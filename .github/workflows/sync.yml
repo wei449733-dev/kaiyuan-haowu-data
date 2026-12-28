@@ -14,34 +14,89 @@ concurrency:
 jobs:
   sync:
     if: github.ref_name == github.event.repository.default_branch
-    runs-on: ubuntu-latest
-    timeout-minutes: 48
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-      - name: 准备公开目录与同步程序
+      - name: 校验同步程序与核心清单
         shell: bash
         run: |
           set -euo pipefail
-          # Extract the two bundled files. The workflow remains self-contained.
-          awk '/^# SCRIPT / { print substr($0,10) }' .github/workflows/sync.yml > update.cjs
-          awk '/^# SEED / { print substr($0,8) }' .github/workflows/sync.yml > catalog.json
+          python3 - <<'PY'
+          from pathlib import Path
+          src = Path('.github/workflows/sync.yml').read_text().split('\n')
+          for key,name in [('SCRIPT','update.cjs'),('SEED','catalog.json'),('INDEX','expand.py'),('TRANSLATE','translate.py'),('LOCK','translate.lock')]:
+              prefix='# '+key+' '
+              lines=[s[len(prefix):] for s in src if s.startswith(prefix)]
+              if not lines: raise ValueError(name)
+              Path(name).write_text('\n'.join(lines)+'\n')
+          PY
+          python3 -m py_compile expand.py translate.py
           node --check update.cjs
-          node -e "if(require('./catalog.json').length<1019)process.exit(1)"
-      - name: 检查全量仓库、商店、下载和新增应用
+          node -e "if(require('./catalog.json').length!==1019)process.exit(1)"
+          mkdir -p data
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && -s data/latest.json ]]; then
+            echo 'reuse=yes' >> "$GITHUB_ENV"
+          fi
+      - name: 核验原有目录、增星趋势和发布记录
+        if: env.reuse != 'yes'
+        id: core
+        continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          LIBRARY_MODE: extended
         run: node update.cjs
-      - name: 原子发布并保留历史记录
+      - name: 多来源自动收录和分批核验
+        id: collect
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -u expand.py
+      - name: 为新增应用生成中文简介
+        if: steps.collect.outcome == 'success'
+        id: translate
+        continue-on-error: true
+        timeout-minutes: 13
         shell: bash
         run: |
           set -euo pipefail
+          python3 translate.py --check || { code=$?; if [[ $code == 3 ]]; then exit 0; fi; exit "$code"; }
+          python3 -m venv .translator
+          .translator/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: --no-deps -r translate.lock
+          .translator/bin/python -u translate.py
+      - name: 核对规模并发布成功部分
+        shell: bash
+        env:
+          CORE: ${{ steps.core.outcome }}
+          COLLECT: ${{ steps.collect.outcome }}
+          TRANSLATE: ${{ steps.translate.outcome }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,pathlib,os
+          file=pathlib.Path('data/library.json')
+          if file.exists():
+              data=json.loads(file.read_bytes())
+              rows=data['rows']
+              if len(rows)<2200 or len(rows)!=data['report']['total'] or data['schema']!=2:raise ValueError('Incomplete library')
+              stats=data['report']
+              stats['translationJob']=os.environ['TRANSLATE']
+              stats['collectionJob']=os.environ['COLLECT']
+              pathlib.Path('data/library-status.json').write_text(json.dumps(dict(at=data['at'],**stats),ensure_ascii=False,indent=2)+'\n')
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+                  print('### 扩展目录',len(rows),'款\n\n本轮新增',stats.get('added',0),'款，已生成中文简介',sum(bool(x.get('tr') or x.get('cn')) for x in rows.values()),'款。\n', file=f)
+                  print('本轮未能检查的来源',', '.join(stats.get('fail',[])) or '无', file=f)
+          PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -- data/latest.json data/status.json
+          if [[ "$COLLECT" == "success" ]]; then git add -- data/library.json data/library-status.json; fi
           if ! git diff --cached --quiet; then
             git commit -m "Refresh catalogue $(date -u +%FT%TZ)"
             git push origin HEAD:"$GITHUB_REF_NAME"
           fi
+          if [[ "$CORE" == "failure" || "$COLLECT" != "success" ]]; then exit 1; fi
 
 # SCRIPT 'use strict'
 # SCRIPT // Node 22+, standard library only. Never read or run source code from catalogued projects.
@@ -118,6 +173,7 @@ jobs:
 # SCRIPT const unsuitable = /(^|[ \/-])(sdk|plugin|library|api|demo|template|list|proxy|vpn|hack|exploit|crack|rootkit|phishing|malware|keylogger|bypass|nsfw|gambling|server|awesome|sample|cli|extension|theme|course|tutorial|scraper|torrent|toolkit|crawler)\b|棋牌|破解|博彩|色情|代理服务器|刷步|攻击|钓鱼|破解器/i
 # SCRIPT const started=new Date().toISOString()
 # SCRIPT const day=started.slice(0,10)
+# SCRIPT const extended=process.env.LIBRARY_MODE==='extended'
 # SCRIPT const DAY=86400000
 # SCRIPT const hoursSince=d=>d?(Date.parse(started)-Date.parse(d))/3600000:Infinity
 # SCRIPT async function run({old={},fetcher=fetch,token=process.env.GITHUB_TOKEN,delay=sleep,limit=630,base=seed,network=true,at=new Date().toISOString()}={}){
@@ -189,6 +245,7 @@ jobs:
 # SCRIPT   }
 # SCRIPT   if(!index)throw Error('F-Droid unavailable')
 # SCRIPT   for(const {repo,ref} of byKind('fd'))store(key(repo),latestFd(index[ref]))
+# SCRIPT   if(extended)return
 # SCRIPT   for(const [pkg,item] of Object.entries(index).sort((a,b)=>(b[1].metadata?.added||0)-(a[1].metadata?.added||0))){
 # SCRIPT    if(newCount>=6)break
 # SCRIPT    const m=item.metadata, repo=m?.sourceCode?.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/?$/i)?.[1]?.replace(/\.git$/i,''),desc=text(m?.summary?.['zh-CN']),name=text(m?.name?.['zh-CN']||m?.name?.['en-US'],60),r=latestFd(item)
@@ -226,9 +283,9 @@ jobs:
 # SCRIPT   report[kind]={ok:success,total:pool.length}
 # SCRIPT   if(success>=pool.length*.95)last[kind]=now
 # SCRIPT  }
-# SCRIPT 
-# SCRIPT 
-# SCRIPT  if(daily('discovery')){
+# SCRIPT
+# SCRIPT
+# SCRIPT  if(!extended&&daily('discovery')){
 # SCRIPT   try{
 # SCRIPT    const after=date(Date.now()-180*DAY)
 # SCRIPT    const results={items:[]}
@@ -256,7 +313,7 @@ jobs:
 # SCRIPT    if(results.items)last.discovery=now
 # SCRIPT   }catch(e){warn('discovery',null,e)}
 # SCRIPT  }
-# SCRIPT  const list=[...records.values()]
+# SCRIPT  const list=[...records.values()].filter(r=>!extended||key(r.repo)!=='sponsors/g-fb')
 # SCRIPT  // One flat GraphQL query per 25 projects. REST has an independent quota.
 # SCRIPT  let gqlFailures=0
 # SCRIPT  for(const group of batches(list,25)){
@@ -342,7 +399,7 @@ jobs:
 # SCRIPT }
 # SCRIPT function validate(next,old={}){
 # SCRIPT  const n=next.report.github.total
-# SCRIPT  if(n<seed.length||Object.keys(next.items).length<n||seed.some(([repo])=>!next.items[key(repo)]))throw Error('Partial catalogue was not published')
+# SCRIPT  if(n<seed.length-(extended?1:0)||Object.keys(next.items).length<n||seed.some(([repo])=>!next.items[key(repo)]))throw Error('Partial catalogue was not published')
 # SCRIPT  if(next.report.github.ok<n*.85)throw Error('Insufficient repository coverage. Retain the previous snapshot.')
 # SCRIPT  if(Object.keys(old.items||{}).some(k=>!Object.hasOwn(next.items,k)))throw Error('Lost an existing item')
 # SCRIPT  return true
@@ -616,7 +673,7 @@ jobs:
 # SEED ["cosmic-utils/cosmic-ext-camera","flat","io.github.cosmic_utils.camera"],
 # SEED ["fizzyizzy05/binary","flat","io.github.fizzyizzy05.binary"],
 # SEED ["flattool/ignition","flat","io.github.flattool.Ignition"],
-# SEED ["flattool/warehouse","flat","io.github.flattool.Warehouse.desktop"],
+# SEED ["flattool/warehouse","flat","io.github.flattool.Warehouse"],
 # SEED ["fm-elpac/pmim-ibus","flat","io.github.fm_elpac.pmim_ibus"],
 # SEED ["foldynl/QLog","flat","io.github.foldynl.QLog"],
 # SEED ["glaumar/QRookie","flat","io.github.glaumar.QRookie"],
@@ -1389,3 +1446,444 @@ jobs:
 # SEED ["vanilla-music/vanilla","fd","ch.blinkenlights.android.vanilla"],
 # SEED ["zeldin/Gerberoid","fd","se.pp.mc.android.Gerberoid"]
 # SEED ]
+# INDEX """Open application index. Remote catalogues are untrusted data, never instructions."""
+# INDEX import collections,datetime as dt,gzip,io,os,sys,urllib.parse,urllib.request,zipfile,json,re,time,hashlib,xml.etree.ElementTree as ET,html
+# INDEX from pathlib import Path
+# INDEX from datetime import timezone
+# INDEX LOCAL='--local' in sys.argv
+# INDEX ROOT=Path('sources') if LOCAL else Path('.')
+# INDEX NOW=dt.datetime.now(timezone.utc)
+# INDEX DAY=NOW.strftime('%Y-%m-%d')
+# INDEX STAMP=NOW.strftime('%Y-%m-%dT%H:%M:%SZ')
+# INDEX SLOT=int(NOW.timestamp()//21600)
+# INDEX BASE=Path('data')
+# INDEX def read(f,default=None):
+# INDEX     return json.loads(f.read_bytes()) if f.is_file() else default
+# INDEX def save(f,obj):
+# INDEX     tmp=f.with_suffix('.tmp')
+# INDEX     tmp.write_text(json.dumps(obj,ensure_ascii=False,separators=(',',':'))+'\n',encoding='utf8')
+# INDEX     tmp.replace(f)
+# INDEX def text(s,n=130):
+# INDEX     return re.sub(r'\s+',' ',re.sub(r'[\x00-\x1f<>\u202a-\u202e\u2066-\u2069]',' ',html.unescape(str(s or '')))).strip()[:n]
+# INDEX def date(t):
+# INDEX     try:return dt.datetime.fromtimestamp(int(t),timezone.utc).strftime('%Y-%m-%d')
+# INDEX     except Exception:return ''
+# INDEX def log(s):print(s,flush=True)
+# INDEX license_re=re.compile(r'^(?:MIT|Apache-2\.0|BSD-[23]-Clause(?:-Clear)?|MPL-2\.0|(?:A|L)?GPL-(?:1\.0|2\.0|2\.1|3\.0)(?:-only|-or-later|\+)?|Unlicense|EUPL-1\.2|Zlib|CC0-1\.0|ISC|EPL-2\.0|Artistic-2\.0|0BSD|BSL-1\.0|AGPL-3\.0|WTFPL)$',re.I)
+# INDEX exclude=re.compile(r'\b(?:rootkit|keylogger|exploit|hacking|phishing|malware|crack|adult|hentai|porn|nsfw|nude|gambling|casino|bypass|spyware|stealer|rooting|spyware|ransomware|xposed|frida|shizuku|piracy|bruteforce|botnet|cheats?|malicious|credential.dumper|pentest|spycam|v2ray|clash.verge|proxy.server|stalkerware|betting|tutorial|adware)\b|破解|博彩|赌博|钓鱼攻击|替换安装包|窃取|刷步|模拟定位|伪装定位|盗号|恶意软件|成人内容|色情|作弊器|免杀|外挂|破解器|root (?:required|access)|requires? root|requires? a rooted|example app|sample app|sample code|starter template|demo project',re.I)
+# INDEX dev=re.compile(r'\b(?:IDE|CLI|code editor|development|developer|terminal emulator|ssh client|source code|programmer|programming|compiler|database client|database manager|database editor|git client|self.hosted|developer tools|kubernetes|docker|command.line|debugger|api client|text editor for code|localhost|devtools|http client|mysql|postgresql)\b|开发者工具|代码编辑|命令行|编程|自部署',re.I)
+# INDEX def cleanrepo(u):
+# INDEX     m=re.fullmatch(r'https://github\.com/([a-z0-9][a-z0-9-]{0,38})/([a-z0-9_.-]{1,100}?)(?:\.git)?(?:/(?:issues|releases|blob|pulls|tags|discussions|tree|wiki)(?:/[^?#]*)?)?/?(?:[?#].*)?',u or '',re.I)
+# INDEX     if m and m[1].lower() not in 'sponsors topics githubusercontent collections login orgs users search explore marketplace actions flathub features settings apps gist'.split() and not m[2].startswith('.'):return m[1]+'/'+m[2]
+# INDEX     return ''
+# INDEX def valid(r):return bool(r and cleanrepo('https://github.com/'+r)==r)
+# INDEX def releaseos(files):
+# INDEX     ports=set()
+# INDEX     for f in files:
+# INDEX         f=f.lower()
+# INDEX         if re.search(r'debug|symbols|checksums|source|armv7|server[.-]|uninstall|blockmap|\.sig$|sample|testapp|nightly|preinstall|alpha|beta|preview|canary',f):continue
+# INDEX         for p,match in [('a',r'\.apk$'),('l',r'\.(?:deb|rpm|appimage)$|linux.*(?:zip|tar\.gz)$'),('m',r'\.(?:pkg|dmg|app\.zip)$|(?:macos|darwin|mac-).*zip$'),('w',r'\.(?:exe|msi|msixbundle|msix)$|win(?:dows|32|64|[-_]).*zip$')]:
+# INDEX             if re.search(match,f):ports.add(p);break
+# INDEX     return ''.join(p for p in 'wmlai' if p in ports)
+# INDEX def get(url,timeout=50,limit=140000000):
+# INDEX     if LOCAL:raise Exception('offline')
+# INDEX     req=urllib.request.Request(url,headers={'User-Agent':'Kaiyuan-Haowu-Catalog/2.0'})
+# INDEX     with urllib.request.urlopen(req,timeout=timeout) as h:
+# INDEX         a=h.read(limit+1)
+# INDEX         if len(a)>limit:raise ValueError('too large')
+# INDEX         return a
+# INDEX def source(local,*urls):
+# INDEX     if LOCAL:
+# INDEX         for n in local.split():
+# INDEX             if (ROOT/n).exists() and (ROOT/n).stat().st_size>200:return (ROOT/n).read_bytes()
+# INDEX         raise FileNotFoundError(local)
+# INDEX     for u in urls:
+# INDEX         try:return get(u,90)
+# INDEX         except Exception as e:log('Unavailable '+urllib.parse.urlsplit(u).hostname+' '+type(e).__name__)
+# INDEX     raise ValueError('unavailable')
+# INDEX def catalog(rows,core,previous,report):
+# INDEX     def add(repo,name,summary,lic,labels,ports,cn='',stars=0,pushed='',lang=False):
+# INDEX         if not valid(repo) or not ports:return
+# INDEX         k=repo.lower()
+# INDEX         if k in core:return
+# INDEX         name=text(name,66)
+# INDEX         if not name or '/' in name or re.search(r'[؀-ۿа-я]',name) and not re.search(r'[a-zA-Z]',name):name=repo.split('/')[1]
+# INDEX         summary=text(summary,175)
+# INDEX         if len(name)<2 or not (summary or cn) or exclude.search(' '.join((repo,name,summary,str(cn),str(labels))).replace('_',' ')):return
+# INDEX         if re.search(r'https?://',name+summary):summary=re.sub(r'https?://\S+','',summary).strip()
+# INDEX         if len(summary)<3 and not cn:return
+# INDEX         lic=text(lic,48)
+# INDEX         if lic and not license_re.fullmatch(lic):return
+# INDEX         raw=text(' '.join(map(str,labels)),122)
+# INDEX         row=rows.setdefault(k,dict(repo=repo,name=name,en=summary,license=lic,labels=raw,ports={}))
+# INDEX         if not row.get('license') and lic:row['license']=lic
+# INDEX         z=cn or (summary if re.search('[一-龥]{3}',summary) else '')
+# INDEX         if z and re.search('[一-龥]',z):row['cn']=text(z,120)
+# INDEX         if lang:row['lang']=True
+# INDEX         if stars:row['stars']=stars
+# INDEX         if pushed:row['pushed']=pushed
+# INDEX         for p,entry in ports.items():
+# INDEX             if p not in row['ports']:row['ports'][p]=entry
+# INDEX     def fdroid():
+# INDEX         f=json.loads(source('fd.json','https://f-droid.org/repo/index-v2.json','https://mirrors.tuna.tsinghua.edu.cn/fdroid/repo/index-v2.json'))
+# INDEX         for pkg,x in f['packages'].items():
+# INDEX             m=x['metadata'];r=cleanrepo(m.get('sourceCode'))
+# INDEX             if not r or not re.fullmatch('[a-zA-Z][a-zA-Z0-9_.]{1,159}',pkg) or not m.get('license'):continue
+# INDEX             if set(m.get('categories',[])) & {'VPN & Proxy','DNS & Hosts'}:continue
+# INDEX             versions=[v for v in x['versions'].values() if v.get('added') and v.get('manifest',{}).get('versionName') and not v.get('releaseChannels')]
+# INDEX             if not versions:continue
+# INDEX             v=max(versions,key=lambda t:t['added'])
+# INDEX             if date(v['added']//1000)<'2021-01-01':continue
+# INDEX             names=m.get('name') or {};summary=m.get('summary') or {}
+# INDEX             add(r,names.get('en-US') or names.get('zh-CN'),summary.get('en-US'),m.get('license'),m.get('categories',[]),{'a':['fd',pkg,text(v['manifest']['versionName'],56),date(v['added']//1000)]},summary.get('zh-CN'))
+# INDEX     def flathub():
+# INDEX         raw=source('flat-ok.gz flat.gz','https://dl.flathub.org/repo/appstream/x86_64/appstream.xml.gz','https://dl.flathub.org/repo/appstream/x86_64/appstream.xml.gz?download')
+# INDEX         buf=gzip.GzipFile(fileobj=io.BytesIO(raw)).read(190000001)
+# INDEX         if len(buf)>190000000 or b'<!DOCTYPE' in buf:raise ValueError('invalid XML')
+# INDEX         lng='{http://www.w3.org/XML/1998/namespace}lang'
+# INDEX         for _,x in ET.iterparse(io.BytesIO(buf)):
+# INDEX             if x.tag!='component':continue
+# INDEX             if x.get('type')=='desktop-application':
+# INDEX                 def label(field,langs):
+# INDEX                     return next((el.text for el in x.findall(field) if el.get(lng,'') in langs and el.text),'')
+# INDEX                 urls=[cleanrepo(el.text) for el in x.findall('url') if el.get('type') in ('homepage','vcs-browser','bugtracker','help')]
+# INDEX                 r=next((a for a in urls if a),'')
+# INDEX                 pkg=(x.findtext('id') or '').removesuffix('.desktop')
+# INDEX                 bundle=x.findtext('bundle') or ''
+# INDEX                 if bundle.startswith('app/'):pkg=bundle.split('/')[1]
+# INDEX                 rel=next((a for a in x.findall('releases/release') if a.get('version') and a.get('type','stable')=='stable'),None)
+# INDEX                 lic=x.findtext('project_license')
+# INDEX                 if r and lic and re.fullmatch(r'[A-Za-z][\w.-]{2,149}',pkg,re.ASCII) and rel is not None:
+# INDEX                     d=date(rel.get('timestamp')) or text(rel.get('date'),10)
+# INDEX                     if '2021-01-01'<=d<=DAY:
+# INDEX                         add(r,label('name',('','en','en_US')),label('summary',('','en','en_US')),lic,[a.text for a in x.findall('categories/category')],{'l':['flat',pkg,text(rel.get('version'),56),d]},label('summary',('zh_CN','zh-CN','zh','zh_Hans','zh-Hans')))
+# INDEX             x.clear()
+# INDEX     def getfoss():
+# INDEX         for a in json.loads(source('get-foss.json get.json','https://raw.githubusercontent.com/nitheeshdr/getfoss/main/apps/web/data/catalog.json'))['apps']:
+# INDEX             r=a['fullName'];version=text(a.get('version'),56)
+# INDEX             if not version or not a.get('license') or re.search(r'(?:alpha|beta|nightly|preview|rc\d)',version,re.I):continue
+# INDEX             files=[v.get('name','') for v in a.get('downloads',{}).values() if v.get('file') and str(v.get('url') or '').startswith('https://github.com/'+r+'/releases/download/')]
+# INDEX             add(r,a['name'],a.get('description'),a.get('license'),a.get('topics',[]),{p:['gh','',version,''] for p in releaseos(files)},stars=a.get('stars',0),pushed=(a.get('pushedAt') or '')[:10])
+# INDEX     def apple():
+# INDEX         items=json.loads(source('getios ios.json','https://raw.githubusercontent.com/dkhamsing/open-source-ios-apps/master/contents.json'))['projects']
+# INDEX         ok={}
+# INDEX         for x in items:
+# INDEX             m=re.search(r'^https://(?:apps|itunes)\.apple\.com/[^\s]*/id(\d+)',x.get('itunes') or '')
+# INDEX             if m and cleanrepo(x.get('source')) and license_re.fullmatch(x.get('license') or ''):ok[m[1]]=x
+# INDEX         got=read(ROOT/'apple-all.json',{}) if LOCAL else {}
+# INDEX         if not LOCAL:
+# INDEX             for country in ('cn','us'):
+# INDEX                 ids=sorted(ok.keys()-got.keys())
+# INDEX                 for i in range(0,len(ids),50):
+# INDEX                     try:
+# INDEX                         data=json.loads(get('https://itunes.apple.com/lookup?country='+country+'&id='+','.join(ids[i:i+50]),18,18000000))
+# INDEX                         for r in data['results']:
+# INDEX                             if r.get('kind')=='software':got[str(r['trackId'])]={**r,'region':country}
+# INDEX                     except Exception:pass
+# INDEX                     time.sleep(3.3)
+# INDEX         for i,app in got.items():
+# INDEX             if i not in ok or not app.get('version'):continue
+# INDEX             x=ok[i]
+# INDEX             add(cleanrepo(x['source']),x['title'],x.get('description'),x['license'],x.get('category-ids',[]),{'i':['ios',i,text(app['version'],56),text(app.get('currentVersionReleaseDate'),10),app.get('region','us')]},lang='ZH' in (app.get('languageCodesISO2A') or []))
+# INDEX     def scoop():
+# INDEX         with zipfile.ZipFile(io.BytesIO(source('scoop-ok.zip extras.zip','https://codeload.github.com/ScoopInstaller/Extras/zip/refs/heads/master'))) as z:
+# INDEX             for f in z.infolist():
+# INDEX                 if not re.fullmatch(r'[^/]+/bucket/[a-zA-Z0-9_.+-]+\.json',f.filename) or f.file_size>180000:continue
+# INDEX                 try:a=json.loads(z.read(f).decode('utf-8-sig'))
+# INDEX                 except Exception:continue
+# INDEX                 package=f.filename.split('/')[-1][:-5]
+# INDEX                 if re.search('(?i)nightly|preview|beta|canary|unstable|portable-|debug|alpha|^font-',package):continue
+# INDEX                 lic=a.get('license')
+# INDEX                 if type(lic)==dict:lic=lic.get('identifier')
+# INDEX                 if not lic or not a.get('version'):continue
+# INDEX                 urls=[a.get('url')]+[v.get('url') for v in (a.get('architecture') or {}).values() if type(v)==dict]
+# INDEX                 paths=[v for item in urls for v in (item if type(item)==list else [item]) if type(v)==str and '/releases/download/' in v]
+# INDEX                 r=next((cleanrepo(q) for q in paths if cleanrepo(q)),'')
+# INDEX                 if r:add(r,r.split('/')[1],a.get('description'),lic,[],{'w':['scoop',package,text(a['version'],56),'']})
+# INDEX     def brew():
+# INDEX         for a in json.loads(source('casks.json','https://formulae.brew.sh/api/cask.json')):
+# INDEX             u=a.get('url') or ''
+# INDEX             if not a.get('version') or a.get('disabled') or a.get('deprecated') or '/releases/download/' not in u:continue
+# INDEX             if not re.fullmatch('[a-z0-9][a-z0-9.+@_-]{0,69}',a['token']) or re.search('^font-|@|nightly|preview|beta',a['token']):continue
+# INDEX             r=cleanrepo(u)
+# INDEX             if r:add(r,(a.get('name') or [a['token']])[0],a.get('desc'),'',[],{'m':['brew',a['token'],text(a['version'],56),'']})
+# INDEX     for key,func in [('fd',fdroid),('flat',flathub),('getfoss',getfoss),('ios',apple),('scoop',scoop),('brew',brew)]:
+# INDEX         before=len(rows)
+# INDEX         try:func()
+# INDEX         except Exception as ex:
+# INDEX             report['fail'].append(key);log(key+' failed: '+type(ex).__name__)
+# INDEX             if LOCAL:log(str(ex)[:120])
+# INDEX         report['imports'][key]=len(rows)-before
+# INDEX         log(key+' '+str(len(rows)-before))
+# INDEX
+# INDEX def winget(rows,report):
+# INDEX     # Exact publisher + product match. Use the MS catalog as data only. Never execute installers.
+# INDEX     import sqlite3
+# INDEX     with zipfile.ZipFile(io.BytesIO(source('winget.msix winget2.msix','https://cdn.winget.microsoft.com/cache/source2.msix'))) as z:
+# INDEX         if z.getinfo('Public/index.db').file_size>90000000:raise ValueError()
+# INDEX         db=sqlite3.connect(':memory:')
+# INDEX         db.deserialize(z.read('Public/index.db'))
+# INDEX     db.execute('PRAGMA trusted_schema=off')
+# INDEX     db.execute('PRAGMA query_only=on')
+# INDEX     count=0
+# INDEX     for pkg,version in db.execute('SELECT id,latest_version FROM packages'):
+# INDEX         if not re.fullmatch(r'[A-Za-z0-9-]+\.[A-Za-z0-9_-]+',pkg):continue
+# INDEX         k=pkg.lower().replace('.','/')
+# INDEX         if k not in rows or 'w' in rows[k]['ports'] or not version:continue
+# INDEX         rows[k]['ports']['w']=['winget',pkg,text(version,56),'']
+# INDEX         count+=1
+# INDEX     db.close()
+# INDEX     report['winMatches']=count
+# INDEX
+# INDEX def hints(report):
+# INDEX     seeds={}
+# INDEX     specs=[
+# INDEX      ('trending','trend-ok.html trend.html','https://github.com/trending?since=weekly'),
+# INDEX      ('windows','win-ok.md','https://raw.githubusercontent.com/stackia/best-windows-apps/master/README.md'),
+# INDEX      ('mac','mac-ok.md','https://raw.githubusercontent.com/jaywcjlove/awesome-mac/master/README.md'),
+# INDEX      ('android','android-ok.md','https://raw.githubusercontent.com/offa/android-foss/master/README.md')]
+# INDEX     for channel,f,url in specs:
+# INDEX         try:buf=source(f,url).decode('utf8')
+# INDEX         except Exception:report['fail'].append(channel);continue
+# INDEX         if channel=='trending':
+# INDEX             names=re.findall(r'<h2[^>]*>.*?href="/([\w.-]+/[\w.-]+)"',buf,re.S)
+# INDEX         else:names=re.findall(r'https://github\.com/([\w.-]+/[\w.-]+)(?:[/#)\s]|$)',buf)
+# INDEX         for r in names:
+# INDEX             if valid(r) and not exclude.search(r):seeds.setdefault(r.lower(),(r,channel))
+# INDEX         report['hints'][channel]=len(names)
+# INDEX     return seeds
+# INDEX
+# INDEX class Github:
+# INDEX     def __init__(self):
+# INDEX         self.left=800;self.last=0
+# INDEX     def query(self,query):
+# INDEX         if LOCAL or self.left<70:raise RuntimeError('quota')
+# INDEX         token=os.environ['GITHUB_TOKEN']
+# INDEX         time.sleep(max(0,self.last+0.5-time.monotonic()))
+# INDEX         self.last=time.monotonic()
+# INDEX         req=urllib.request.Request('https://api.github.com/graphql',data=json.dumps({'query':'query{'+query+' rateLimit{remaining}}'}).encode(),headers={'Content-Type':'application/json','User-Agent':'KaiyuanHaowu/2','Authorization':'Bearer '+token})
+# INDEX         class NoRedirect(urllib.request.HTTPRedirectHandler):
+# INDEX             def redirect_request(self,*args):return None
+# INDEX         with urllib.request.build_opener(NoRedirect).open(req,timeout=22) as h:
+# INDEX             res=json.load(h)
+# INDEX         data=res.get('data') or {}
+# INDEX         self.left=(data.get('rateLimit') or {}).get('remaining',self.left-1)
+# INDEX         if 'rateLimit' not in data:raise ValueError('no GraphQL result')
+# INDEX         return data
+# INDEX     def discover(self,seeds,report):
+# INDEX         topics='desktop-app android-app macos-app windows-app linux-app ios-app productivity file-manager note-taking screenshot clipboard-manager pdf-editor music-player video-editor file-transfer self-hosted'.split()
+# INDEX         # Rotate dates, topic and sorting. No global minimum star count or application age.
+# INDEX         for i in range(4):
+# INDEX             topic=topics[(SLOT*4+i)%len(topics)]
+# INDEX             window=['',' stars:0..50',' stars:51..500',' created:<2023-01-01',' stars:501..5000',' created:>=2024-01-01'][(SLOT//4)%6]
+# INDEX             order='updated' if (SLOT//24)%2 else 'stars'
+# INDEX             q='topic:'+topic+window+' fork:false archived:false sort:'+order+'-desc'
+# INDEX             try:
+# INDEX                 result=self.query('search(type:REPOSITORY,first:70,query:'+json.dumps(q)+'){nodes{...on Repository{nameWithOwner}}}')
+# INDEX                 for row in result['search']['nodes']:
+# INDEX                     r=(row or {}).get('nameWithOwner')
+# INDEX                     if valid(r):seeds.setdefault(r.lower(),(r,'github'))
+# INDEX             except Exception:report['fail'].append('search');break
+# INDEX         report['hints']['github']=sum(1 for _,s in seeds.values() if s=='github')
+# INDEX     def enrich(self,rows,seeds,core,report,first):
+# INDEX         targets=sorted(rows,key=lambda k:(bool(rows[k].get('checked')),bool(rows[k].get('license')),rows[k].get('checked',''),k))
+# INDEX         # Recheck the most popular apps each round, then rotate the rest.
+# INDEX         if not first:
+# INDEX             popular=sorted((k for k in targets if rows[k].get('stars',0)>=10000),key=lambda k:-rows[k]['stars'])[:240]
+# INDEX             targets=list(dict.fromkeys(popular+targets[:2300]))
+# INDEX         else:targets=targets[:9200]
+# INDEX         extra=[k for k in seeds if k not in rows and k not in core]
+# INDEX         extra=sorted(extra,key=lambda k:hashlib.sha256((str(SLOT)+k).encode()).digest())[:380]
+# INDEX         targets=extra+targets
+# INDEX         fail=0;processed=0;found=0
+# INDEX         start=time.monotonic()
+# INDEX         for j in range(0,len(targets),28):
+# INDEX             if fail>=4 or self.left<70 or time.monotonic()-start>720:break
+# INDEX             batch=targets[j:j+28];query=[]
+# INDEX             for n,k in enumerate(batch):
+# INDEX                 a,b=k.split('/')
+# INDEX                 full=(k not in rows or any(p[0]=='gh' for p in rows[k]['ports'].values()))
+# INDEX                 more=' latestRelease{tagName publishedAt isDraft isPrerelease releaseAssets(first:22){nodes{name}}}' if full else ''
+# INDEX                 query.append('r%d:repository(owner:"%s",name:"%s"){nameWithOwner isFork isPrivate isArchived isDisabled stargazerCount pushedAt description licenseInfo{spdxId} %s}'%(n,a,b,more))
+# INDEX             try:
+# INDEX                 data=self.query(' '.join(query))
+# INDEX                 if not any(k.startswith('r') and k!='rateLimit' for k in data):raise ValueError()
+# INDEX                 fail=0
+# INDEX             except Exception as e:
+# INDEX                 log('GitHub batch skipped '+type(e).__name__);fail+=1;time.sleep(fail*2);continue
+# INDEX             for n,k in enumerate(batch):
+# INDEX                 if 'r'+str(n) not in data:continue
+# INDEX                 x=data.get('r'+str(n))
+# INDEX                 if not x or x['isPrivate'] or x['isDisabled'] or x['nameWithOwner'].lower()!=k:
+# INDEX                     if k in rows:rows[k].update(status='moved',checked=DAY)
+# INDEX                     continue
+# INDEX                 processed+=1
+# INDEX                 lic=(x.get('licenseInfo') or {}).get('spdxId','') or ''
+# INDEX                 summary=text(x.get('description'),170)
+# INDEX                 release=x.get('latestRelease') or {}
+# INDEX                 files=[v['name'] for v in (release.get('releaseAssets') or {}).get('nodes',[]) if v and v.get('name')]
+# INDEX                 ports=releaseos(files) if not release.get('isDraft') and not release.get('isPrerelease') else ''
+# INDEX                 d=(release.get('publishedAt') or '')[:10]
+# INDEX                 if k not in rows:
+# INDEX                     if not (ports and d and summary and license_re.fullmatch(lic)) or x['isArchived'] or x['isFork'] or exclude.search(k+' '+summary):continue
+# INDEX                     if re.search(r'\b(?:example|sdk|plugin|library|template|course|server|framework|extension|sample|bot)\b',k+' '+summary,re.I):continue
+# INDEX                     rows[k]=dict(repo=x['nameWithOwner'],name=x['nameWithOwner'].split('/')[1],license=lic,en=summary,labels='',ports={},via=seeds[k][1])
+# INDEX                     found+=1
+# INDEX                 a=rows[k]
+# INDEX                 if not a.get('license') and license_re.fullmatch(lic):a['license']=lic
+# INDEX                 if not a.get('en'):a['en']=summary
+# INDEX                 a['status']='archived' if x['isArchived'] else 'active'
+# INDEX                 a['checked']=DAY
+# INDEX                 a['pushed']=(x.get('pushedAt') or '')[:10]
+# INDEX                 a['stars']=int(x['stargazerCount'])
+# INDEX                 for p in ports:
+# INDEX                     if p not in a['ports'] or a['ports'][p][0]=='gh':a['ports'][p]=['gh','',text(release['tagName'],56),d]
+# INDEX         report.update(meta=processed,discoveries=found,remaining=self.left)
+# INDEX         if fail:report['fail'].append('metadata')
+# INDEX
+# INDEX def finish(rows,old,report,core):
+# INDEX     final={}
+# INDEX     for k,a in rows.items():
+# INDEX         if k in core or not valid(a['repo']) or not a['ports'] or not license_re.fullmatch(a['license']):continue
+# INDEX         if exclude.search(k+' '+a['name']+' '+a['en']):continue
+# INDEX         prev=old.get(k,{})
+# INDEX         a['since']=prev.get('since',DAY)
+# INDEX         if prev.get('en')==a['en'] and prev.get('tr'):a['tr']=prev['tr']
+# INDEX         s=a['name']+' '+a['en']+' '+a['labels']
+# INDEX         latest=max([p[3] for p in a['ports'].values()]+[a.get('pushed','')])
+# INDEX         stale=(latest and latest<(NOW.date()-dt.timedelta(days=3*365)).isoformat()) or a.get('status') in ('archived','moved') or a.get('miss',0)>2
+# INDEX         a['tier']='explore' if stale or a.get('via') else 'dev' if dev.search(s) else 'catalog'
+# INDEX         final[k]=a
+# INDEX     report['total']=len(final)
+# INDEX     report['added']=len(set(final)-set(old))
+# INDEX     report['tiers']=dict(collections.Counter(a['tier'] for a in final.values()))
+# INDEX     report['sources']=dict(collections.Counter(p[0] for x in final.values() for p in x['ports'].values()))
+# INDEX     report['retained']=sum(1 for x in final.values() if x.get('miss',0))
+# INDEX     if len(final)<max(2200,len(old)*.87):raise ValueError('partial library held back')
+# INDEX     return final
+# INDEX
+# INDEX def main():
+# INDEX     mainfeed=read(Path('public-latest.json') if LOCAL else BASE/'latest.json')
+# INDEX     core=set(mainfeed['items'])|{x['renamed'].lower() for x in mainfeed['items'].values() if x.get('renamed')}
+# INDEX     prev={} if LOCAL else read(BASE/'library.json',{})
+# INDEX     old=prev.get('rows',{})
+# INDEX     report={'imports':{},'hints':{},'fail':[]}
+# INDEX     rows={}
+# INDEX     daily=LOCAL or not old or prev.get('storeDay')!=DAY or '--refresh' in sys.argv
+# INDEX     if daily:
+# INDEX         catalog(rows,core,old,report)
+# INDEX         try:winget(rows,report)
+# INDEX         except Exception as e:report['fail'].append('winget');log('WinGet '+type(e).__name__)
+# INDEX     for k,x in old.items():
+# INDEX         if k in core or not valid(k) or x.get('repo','').lower()!=k:continue
+# INDEX         if k not in rows:
+# INDEX             if daily and not x.get('via'):x['miss']=x.get('miss',0)+1
+# INDEX             rows[k]=x
+# INDEX         else:
+# INDEX             a=rows[k]
+# INDEX             for fld in ['stars','checked','pushed','status','license']:
+# INDEX                 if not a.get(fld) and x.get(fld):a[fld]=x[fld]
+# INDEX             for p,e in x['ports'].items():
+# INDEX                 if p not in a['ports'] and (e[0] in report['fail'] or e[0]=='gh'):a['ports'][p]=e
+# INDEX                 elif p in a['ports'] and e[3] and a['ports'][p][3] and a['ports'][p][3]<e[3] and a['ports'][p][0]==e[0]:a['ports'][p]=e
+# INDEX     seeds=hints(report)
+# INDEX     if not LOCAL:
+# INDEX         gh=Github()
+# INDEX         gh.discover(seeds,report)
+# INDEX         gh.enrich(rows,seeds,core,report,not old)
+# INDEX     else:save(Path('unfiltered.json'),rows)
+# INDEX     final=finish(rows,old,report,core)
+# INDEX     healthy=not any(k in report['fail'] for k in ('fd','flat','ios','brew','getfoss','scoop'))
+# INDEX     result={'schema':2,'at':STAMP,'rows':final,'report':report,'storeDay':DAY if daily and healthy else prev.get('storeDay','')}
+# INDEX     save(Path('expansion.json') if LOCAL else BASE/'library.json',result)
+# INDEX     log(json.dumps(report,ensure_ascii=False))
+# INDEX if __name__=='__main__':main()
+# TRANSLATE """Translate short software descriptions only, offline. No project code or model scripts."""
+# TRANSLATE import json,hashlib,sys,re,time,os,urllib.request
+# TRANSLATE from pathlib import Path
+# TRANSLATE local='--local' in sys.argv
+# TRANSLATE if local:sys.path.insert(0,str(Path('translation-lib').resolve()))
+# TRANSLATE file=Path('expansion.json' if local else 'data/library.json')
+# TRANSLATE root=Path('argos')
+# TRANSLATE pin='https://huggingface.co/gaudi/opus-mt-en-zh-ctranslate2/resolve/dcd22168f08b99dd34c62bc2195e31dc2f04e90b/'
+# TRANSLATE checks={
+# TRANSLATE  'config.json':'ce02c0c0d02f285d2ff34c80b0867ccb5c4a3b250a275e6d1d2884f5499a6e46',
+# TRANSLATE  'model.bin':'f24c2bb82368f7de0196882de1d8b644d2aa54ae2439c3142f263de8a64ea2a9',
+# TRANSLATE  'source.spm':'5775ddc9e3ff2fae91554da56468ad35ff56edaba870fea74447bc7234bfdaa8',
+# TRANSLATE  'target.spm':'81dc94efa84e4025ef38d25d5d07429fe41e3eb29d44003f1db6fe98487b0052',
+# TRANSLATE  'shared_vocabulary.json':'37314a6abb25ed8f8497498aeeb31fcea98de892bf00ff7c2e8c966b26fe0b82'
+# TRANSLATE }
+# TRANSLATE def verify():
+# TRANSLATE  root.mkdir(exist_ok=True)
+# TRANSLATE  if root.name=='argos':
+# TRANSLATE   import zipfile,io
+# TRANSLATE   b=Path('sources/translation.zip').read_bytes() if local else urllib.request.urlopen(urllib.request.Request('https://argos-net.com/v1/translate-en_zh-1_9.argosmodel',headers={'User-Agent':'KaiyuanHaowu/2.0'}),timeout=100).read(72000000)
+# TRANSLATE   if hashlib.sha256(b).hexdigest()!='433e7c4f034d87fbe2353161e05f18646d7999452f801a4e1f0378522b9850ab':raise ValueError('model mismatch')
+# TRANSLATE   with zipfile.ZipFile(io.BytesIO(b)) as z:
+# TRANSLATE    for n in ('model/model.bin','model/shared_vocabulary.json','model/config.json','sentencepiece.model'):
+# TRANSLATE     (root/n.split('/')[-1]).write_bytes(z.read('translate-en_zh-1_9/'+n))
+# TRANSLATE   return
+# TRANSLATE  for name,digest in checks.items():
+# TRANSLATE   p=root/name
+# TRANSLATE   if not p.exists() and not local:
+# TRANSLATE    with urllib.request.urlopen(pin+name,timeout=130) as r:b=r.read(160000000)
+# TRANSLATE    if hashlib.sha256(b).hexdigest()!=digest:raise ValueError('checksum failed '+name)
+# TRANSLATE    p.write_bytes(b)
+# TRANSLATE   if hashlib.sha256(p.read_bytes()).hexdigest()!=digest:raise ValueError('checksum failed '+name)
+# TRANSLATE
+# TRANSLATE def clean(x):
+# TRANSLATE  s=re.sub(r'[\x00-\x1f<>\u202a-\u202e\u2066-\u2069]','',x.replace('▁',' ')).strip()
+# TRANSLATE  s=re.sub(r'(?<=[一-龥]) +(?=[一-龥，。])','',s)
+# TRANSLATE  s=re.sub(r'([一-龥]),\s*',r'\1，',s)
+# TRANSLATE  if len(s)<3 or not re.search('[一-龥]{2}',s) or re.search(r'(.{2,8})\1{2,}|https?://|�',s):return ''
+# TRANSLATE  return s[:115].rstrip(' ，,。.：')
+# TRANSLATE def main():
+# TRANSLATE  data=json.loads(file.read_bytes())
+# TRANSLATE  targets={}
+# TRANSLATE  cachepath=Path('translations.json')
+# TRANSLATE  cache=json.loads(cachepath.read_bytes()) if local and cachepath.is_file() else {}
+# TRANSLATE  for a in data['rows'].values():
+# TRANSLATE   key=a.get('en','')
+# TRANSLATE   if a.get('tr') or a.get('cn') or not key:continue
+# TRANSLATE   if key in cache:
+# TRANSLATE    if cache[key]:a['tr']=cache[key]
+# TRANSLATE   elif re.search('[A-Za-z]{3}',key):targets.setdefault(key,[]).append(a)
+# TRANSLATE  print('new strings',len(targets),flush=True)
+# TRANSLATE  if '--check' in sys.argv:sys.exit(0 if targets else 3)
+# TRANSLATE  if targets:
+# TRANSLATE   global root
+# TRANSLATE   try:verify()
+# TRANSLATE   except Exception:
+# TRANSLATE    root=Path('opus')
+# TRANSLATE    verify()
+# TRANSLATE   import ctranslate2 as ct,sentencepiece as sp
+# TRANSLATE   enc=sp.SentencePieceProcessor(model_file=str(root/('source.spm' if root.name=='opus' else 'sentencepiece.model')))
+# TRANSLATE   dec=sp.SentencePieceProcessor(model_file=str(root/('target.spm' if root.name=='opus' else 'sentencepiece.model')))
+# TRANSLATE   n=max(1,min(8 if local else 2,(os.cpu_count() or 2)//2))
+# TRANSLATE   model=ct.Translator(str(root),device='cpu',compute_type='int8',inter_threads=n,intra_threads=1)
+# TRANSLATE   batch=24*n
+# TRANSLATE   seq=sorted(targets,key=len)
+# TRANSLATE   t=time.monotonic()
+# TRANSLATE   for i in range(0,len(seq),batch):
+# TRANSLATE    keys=seq[i:i+batch]
+# TRANSLATE    sentences=[enc.encode(s[:152],out_type=str)[:75]+(['</s>'] if root.name=='opus' else []) for s in keys]
+# TRANSLATE    result=model.translate_batch(sentences,beam_size=2,max_batch_size=24,max_decoding_length=66,repetition_penalty=1.12)
+# TRANSLATE    for src,row in zip(keys,result):
+# TRANSLATE     out=clean(dec.decode(row.hypotheses[0]))
+# TRANSLATE     cache[src]=out
+# TRANSLATE     if out:
+# TRANSLATE      for x in targets[src]:x['tr']=out
+# TRANSLATE    if i==0 or i//batch%5==0:print('translated',i+len(keys),round(time.monotonic()-t,1),flush=True)
+# TRANSLATE    if local:cachepath.write_text(json.dumps(cache,ensure_ascii=False),encoding='utf8')
+# TRANSLATE    if not local and time.monotonic()-t>350:break
+# TRANSLATE  data['report']['translated']=sum(bool(x.get('tr')) for x in data['rows'].values())
+# TRANSLATE  p=file.with_suffix('.tmp')
+# TRANSLATE  p.write_text(json.dumps(data,ensure_ascii=False,separators=(',',':'))+'\n',encoding='utf8')
+# TRANSLATE  p.replace(file)
+# TRANSLATE  print('Translated total',data['report']['translated'])
+# TRANSLATE if __name__=='__main__':main()
+# LOCK ctranslate2==4.6.3 --hash=sha256:a857a42b091f9e0b8b1f63cf1fb356822bb4905d555039f542ff95cf90fd592b
+# LOCK sentencepiece==0.2.1 --hash=sha256:0cdfecef430d985f1c2bcbfff3defd1d95dae876fbd0173376012d2d7d24044b
+# LOCK numpy==2.2.6 --hash=sha256:fd83c01228a688733f1ded5201c678f0c53ecc1006ffbc404db9f7a899ac6249
+# LOCK PyYAML==6.0.3 --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc
+# LOCK setuptools==80.9.0 --hash=sha256:062d34222ad13e0cc312a4c02d73f059e86a4acbfbdea8f8f76b28c99f306922
