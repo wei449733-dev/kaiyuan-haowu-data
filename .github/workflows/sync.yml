@@ -1,0 +1,1391 @@
+name: 开源好物数据同步
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/sync.yml'
+  schedule:
+    - cron: '17 0,6,12,18 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: catalog-production
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: 准备公开目录与同步程序
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Extract the two bundled files. The workflow remains self-contained.
+          awk '/^# SCRIPT / { print substr($0,10) }' .github/workflows/sync.yml > update.cjs
+          awk '/^# SEED / { print substr($0,8) }' .github/workflows/sync.yml > catalog.json
+          node --check update.cjs
+          node -e "if(require('./catalog.json').length<1019)process.exit(1)"
+      - name: 检查全量仓库、商店、下载和新增应用
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node update.cjs
+      - name: 原子发布并保留历史记录
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- data/latest.json data/status.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Refresh catalogue $(date -u +%FT%TZ)"
+            git push origin HEAD:"$GITHUB_REF_NAME"
+          fi
+
+# SCRIPT 'use strict'
+# SCRIPT // Node 22+, standard library only. Never read or run source code from catalogued projects.
+# SCRIPT const fs = require('node:fs')
+# SCRIPT const { setTimeout: sleep } = require('node:timers/promises')
+# SCRIPT const seed = require('./catalog.json')
+# SCRIPT const key = value => value.toLowerCase()
+# SCRIPT const safeRepo = x => typeof x==='string' && /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/i.test(x) && !/\/\.{1,2}$/.test(x)
+# SCRIPT const text = (v,n=130) => String(v??'').replace(/[\x00-\x1f<>\u202a-\u202e\u2066-\u2069]/g,' ').replace(/\s+/g,' ').trim().slice(0,n)
+# SCRIPT const date = v => {const d=new Date(v);return Number.isFinite(+d)?d.toISOString().slice(0,10):''}
+# SCRIPT const num = x => Number.isSafeInteger(x)&&x>=0
+# SCRIPT const batches = (a,n) => Array.from({length:Math.ceil(a.length/n)},(_,j)=>a.slice(j*n,(j+1)*n))
+# SCRIPT const ghBase='https://api.github.com/'
+# SCRIPT const supported = /\.(apk|dmg|pkg|msi|exe|msixbundle|appimage|rpm|deb|app\.zip)$/i
+# SCRIPT function packages(repo,r){
+# SCRIPT  return (r.assets||[]).filter(a=>{
+# SCRIPT   const name=a.name||''
+# SCRIPT   if(!supported.test(name)&&!/(?:mac|darwin|linux|win).*\.(tar\.gz|zip)$/i.test(name))return false
+# SCRIPT   if(/debug|symbols|\.blockmap|headless|server-|sources?|arm32|armv7|\.sha\d|\.sig$/i.test(name))return false
+# SCRIPT   try{const u=new URL(a.browser_download_url)
+# SCRIPT    return u.origin==='https://github.com'&&!u.username&&!u.password&&u.pathname.toLowerCase().startsWith('/'+key(repo)+'/releases/download/')&&num(a.size)
+# SCRIPT   }catch{return false}
+# SCRIPT  })
+# SCRIPT }
+# SCRIPT function releaseData(repo,rows){
+# SCRIPT  if(!Array.isArray(rows))throw Error('release format')
+# SCRIPT  const stable=rows.filter(r=>!r.draft&&!r.prerelease&&r.published_at&&String(r.html_url).toLowerCase().startsWith('https://github.com/'+key(repo)+'/releases/')).sort((a,b)=>b.published_at.localeCompare(a.published_at)).slice(0,8)
+# SCRIPT  if(!stable.length)return null
+# SCRIPT  const releases=stable.map(r=>({v:text(r.tag_name,80),d:date(r.published_at),url:r.html_url,n:packages(repo,r).reduce((n,a)=>n+(num(a.download_count)?a.download_count:0),0)}))
+# SCRIPT  return {releases,assets:packages(repo,stable[0]).slice(0,100).map(a=>[text(a.name,255),a.browser_download_url,a.size])}
+# SCRIPT }
+# SCRIPT function mergeWeeks(old,rows){
+# SCRIPT  if(!Array.isArray(rows))throw Error('trend format')
+# SCRIPT  const m=new Map((old||[]).map(w=>[w[0],w]))
+# SCRIPT  let n=0
+# SCRIPT  for(const w of rows)if(num(w.week)&&w.week>0&&w.days?.length===7&&w.days.every(num)){m.set(w.week,[w.week,...w.days]);n++}
+# SCRIPT  if(!n&&rows.length)throw Error('empty history')
+# SCRIPT  return [...m.values()].sort((a,b)=>b[0]-a[0]).slice(0,54)
+# SCRIPT }
+# SCRIPT function latestFd(pkg){
+# SCRIPT  const r=Object.values(pkg?.versions||{}).filter(x=>x.added&&x.manifest?.versionName&&!x.releaseChannels?.length).sort((a,b)=>b.added-a.added)[0]
+# SCRIPT  return r?{version:text(r.manifest.versionName,75),storeDate:date(r.added)}:null
+# SCRIPT }
+# SCRIPT function describe(s){
+# SCRIPT  for(const [re,cat,kind,desc] of [
+# SCRIPT   [/clipboard|剪贴板/i,'系','剪贴板','管理和查找复制过的内容'],
+# SCRIPT   [/screenshot|screen.?capture|截图/i,'图','截图工具','截取屏幕画面并保存为图片'],
+# SCRIPT   [/screen.?record|录屏/i,'影','录屏','录制屏幕上的操作过程'],
+# SCRIPT   [/video.?player|视频播放/i,'影','视频播放','打开并播放视频文件'],
+# SCRIPT   [/music.?player|音乐播放/i,'影','音乐播放','播放音乐，整理日常听歌内容'],
+# SCRIPT   [/video.?edit|剪辑/i,'影','视频剪辑','剪辑和处理视频片段'],
+# SCRIPT   [/image.?edit|photo.?edit|修图/i,'图','图片处理','编辑照片和图像'],
+# SCRIPT   [/note.?taking|markdown.?editor|笔记/i,'办','笔记','记录想法并整理笔记'],
+# SCRIPT   [/pdf.?reader|pdf.?viewer|pdf阅读/i,'办','PDF 阅读','打开和阅读 PDF 文档'],
+# SCRIPT   [/expense.?tracker|budget.?manager|记账/i,'办','记账','记录日常收支'],
+# SCRIPT   [/task.?manage|todo.?list|待办/i,'办','待办清单','整理待办事项和计划'],
+# SCRIPT   [/file.?transfer|file.?sharing|互传/i,'网','文件互传','在设备之间传送文件'],
+# SCRIPT   [/weather|天气/i,'手','天气预报','查看天气信息'],
+# SCRIPT   [/calendar|日历/i,'办','日历日程','查看日历和安排日程'],
+# SCRIPT   [/file.?manager|文件管理/i,'系','文件管理','浏览和管理本地文件'],
+# SCRIPT   [/rss.?reader|feed.?reader|订阅阅读/i,'办','订阅阅读','集中阅读订阅的信息源']
+# SCRIPT  ])if(re.test(s))return {cat,kind,desc}
+# SCRIPT }
+# SCRIPT function inferOS(assets){
+# SCRIPT  const os=new Set()
+# SCRIPT  for(const [f] of assets){
+# SCRIPT   if(/\.(exe|msi|msixbundle)$/i.test(f))os.add('w')
+# SCRIPT   if(/\.(dmg|pkg|app\.zip)$/i.test(f))os.add('m')
+# SCRIPT   if(/\.(appimage|deb|rpm)$/i.test(f))os.add('l')
+# SCRIPT   if(/\.apk$/i.test(f))os.add('a')
+# SCRIPT  }
+# SCRIPT  return [...os].join('')
+# SCRIPT }
+# SCRIPT const unsuitable = /(^|[ \/-])(sdk|plugin|library|api|demo|template|list|proxy|vpn|hack|exploit|crack|rootkit|phishing|malware|keylogger|bypass|nsfw|gambling|server|awesome|sample|cli|extension|theme|course|tutorial|scraper|torrent|toolkit|crawler)\b|棋牌|破解|博彩|色情|代理服务器|刷步|攻击|钓鱼|破解器/i
+# SCRIPT const started=new Date().toISOString()
+# SCRIPT const day=started.slice(0,10)
+# SCRIPT const DAY=86400000
+# SCRIPT const hoursSince=d=>d?(Date.parse(started)-Date.parse(d))/3600000:Infinity
+# SCRIPT async function run({old={},fetcher=fetch,token=process.env.GITHUB_TOKEN,delay=sleep,limit=630,base=seed,network=true,at=new Date().toISOString()}={}){
+# SCRIPT  if(!token)throw Error('Use GitHub Actions with the job-scoped GITHUB_TOKEN.')
+# SCRIPT  if(!network)throw Error('Network disabled')
+# SCRIPT  const data=structuredClone(old.items||{}), records=new Map(), warnings=[], report={}, now=at
+# SCRIPT  const warn=(source,repo,error)=>{if(warnings.length<80)warnings.push([source,repo||'',error?.code||'no-data'])}
+# SCRIPT  for(const [repo,kind,ref] of base){
+# SCRIPT   if(!safeRepo(repo)||records.has(key(repo)))throw Error('Invalid seed '+repo)
+# SCRIPT   const k=key(repo);records.set(k,{repo,kind,ref});if(!data[k])data[k]={}
+# SCRIPT  }
+# SCRIPT  for(const [k,x] of Object.entries(data))if(x.newApp&&safeRepo(x.newApp.repo)&&key(x.newApp.repo)===k&&!records.has(k))records.set(k,{repo:x.newApp.repo,kind:x.newApp.pkg?'fd':'gh',ref:x.newApp.pkg||''})
+# SCRIPT  let lastGh=0,used=0
+# SCRIPT  const stopped=new Set()
+# SCRIPT  async function request(url,{body,head=false,timeout=24000,attempts=3}={}){
+# SCRIPT   const gh=url.startsWith(ghBase),bucket=body?'gql':url.startsWith(ghBase+'search/')?'search':'rest'
+# SCRIPT   for(let attempt=0;attempt<attempts;attempt++){
+# SCRIPT    if(gh&&stopped.has(bucket))throw Object.assign(Error('quota'),{code:'quota'})
+# SCRIPT    const headers={'User-Agent':'Kaiyuan-Haowu-Sync/1.0'}
+# SCRIPT    if(gh){
+# SCRIPT     if(!body&&bucket==='rest'&&++used>960){stopped.add(bucket);throw Error('budget')}
+# SCRIPT     await delay(Math.max(0,lastGh+350-Date.now()))
+# SCRIPT     lastGh=Date.now()
+# SCRIPT     headers.Accept='application/vnd.github+json'
+# SCRIPT     headers.Authorization='Bearer '+token
+# SCRIPT     if(body)headers['Content-Type']='application/json'
+# SCRIPT    }
+# SCRIPT    try{
+# SCRIPT     const r=await fetcher(url,{method:head?'HEAD':body?'POST':'GET',signal:AbortSignal.timeout(timeout),redirect:gh||head?'manual':'follow',headers,body:body&&JSON.stringify(body)})
+# SCRIPT     if(gh&&(r.headers.get('x-ratelimit-remaining')==='0'||r.status===429))stopped.add(bucket)
+# SCRIPT     if(head)return r.status
+# SCRIPT     if(!r.ok){
+# SCRIPT      await r.body?.cancel()
+# SCRIPT      throw Object.assign(Error('HTTP '+r.status),{code:r.status})
+# SCRIPT     }
+# SCRIPT     return await r.json()
+# SCRIPT    }catch(e){
+# SCRIPT     if((e.code>=400&&e.code<500)||attempt+1===attempts||stopped.has(bucket))throw e
+# SCRIPT     await delay(1500*2**attempt)
+# SCRIPT    }
+# SCRIPT   }
+# SCRIPT  }
+# SCRIPT  const gh=(path,options)=>request(ghBase+path,options)
+# SCRIPT  function store(k,row,extras={}){
+# SCRIPT   if(!row?.version||!row.storeDate||row.storeDate>day||data[k].storeDate>row.storeDate)return false
+# SCRIPT   const x=data[k]
+# SCRIPT   if(!x.storeDate||x.storeDate<=row.storeDate)Object.assign(x,row,extras)
+# SCRIPT   x.storeAt=now
+# SCRIPT   return true
+# SCRIPT  }
+# SCRIPT  const previous=old.last||{},last={...previous}
+# SCRIPT  const all=[...records.values()]
+# SCRIPT  const byKind=kind=>all.filter(r=>r.kind===kind)
+# SCRIPT  const daily=source=>!previous[source]||previous[source].slice(0,10)!==day
+# SCRIPT  const sites=[['fd','F-Droid'],['ios','App Store'],['flat','Flathub']]
+# SCRIPT  let newCount=0,nextId=Math.max(5000000000,...Object.values(data).map(x=>x.newApp?.i||0))
+# SCRIPT  function discover(repo,newApp,extra={}){
+# SCRIPT   if(!safeRepo(repo)||records.has(key(repo))||newCount>=12||!newApp.name||newApp.name.length>60)return
+# SCRIPT   const k=key(repo)
+# SCRIPT   if(unsuitable.test(repo+' '+newApp.name+' '+newApp.desc))return
+# SCRIPT   if(Object.values(data).some(v=>v.newApp?.name===newApp.name&&v.newApp.os===newApp.os))return
+# SCRIPT   const x={newApp:{...newApp,i:++nextId,repo,discovered:day},...extra}
+# SCRIPT   data[k]=x;records.set(k,{repo,kind:newApp.pkg?'fd':'gh',ref:newApp.pkg||''});newCount++
+# SCRIPT  }
+# SCRIPT  async function android(){
+# SCRIPT   let index
+# SCRIPT   for(const u of ['https://f-droid.org/repo/index-v2.json','https://mirrors.tuna.tsinghua.edu.cn/fdroid/repo/index-v2.json']){
+# SCRIPT    try{index=(await request(u,{timeout:95000,attempts:2})).packages;if(index&&Object.keys(index).length>=byKind('fd').length)break}catch{}
+# SCRIPT   }
+# SCRIPT   if(!index)throw Error('F-Droid unavailable')
+# SCRIPT   for(const {repo,ref} of byKind('fd'))store(key(repo),latestFd(index[ref]))
+# SCRIPT   for(const [pkg,item] of Object.entries(index).sort((a,b)=>(b[1].metadata?.added||0)-(a[1].metadata?.added||0))){
+# SCRIPT    if(newCount>=6)break
+# SCRIPT    const m=item.metadata, repo=m?.sourceCode?.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/?$/i)?.[1]?.replace(/\.git$/i,''),desc=text(m?.summary?.['zh-CN']),name=text(m?.name?.['zh-CN']||m?.name?.['en-US'],60),r=latestFd(item)
+# SCRIPT    if(!repo||!r||records.has(key(repo))||!(/^[a-zA-Z][\w.]+$/.test(pkg))||!/[一-龥]/.test(desc)||!m.license||/nonfree|nolicen/i.test(m.license)||hoursSince(r.storeDate)>24*90)continue
+# SCRIPT    const d=describe(name+' '+desc+' '+m.categories?.join(' '))
+# SCRIPT    if(!d)continue
+# SCRIPT    discover(repo,{name,os:'a',kind:d.kind,cat:d.cat,desc,license:text(m.license,50),pkg},{...r,storeAt:now})
+# SCRIPT   }
+# SCRIPT  }
+# SCRIPT  async function apple(){
+# SCRIPT   const missing=new Map(byKind('ios').map(x=>[String(x.ref),key(x.repo)]))
+# SCRIPT   for(const cc of ['cn','us'])for(const ids of batches([...missing.keys()],50)){
+# SCRIPT    const result=await request('https://itunes.apple.com/lookup?country='+cc+'&id='+ids.join(','))
+# SCRIPT    for(const r of result.results||[]){
+# SCRIPT     const id=String(r.trackId)
+# SCRIPT     if(missing.has(id)&&store(missing.get(id),{version:text(r.version,60),storeDate:date(r.currentVersionReleaseDate)},{minimum:text(r.minimumOsVersion,18),region:cc==='us'?'其他地区':''}))missing.delete(id)
+# SCRIPT    }
+# SCRIPT   }
+# SCRIPT  }
+# SCRIPT  async function linux(){
+# SCRIPT   for(const {repo,ref} of byKind('flat')){
+# SCRIPT    try{
+# SCRIPT     const result=await request('https://flathub.org/api/v2/appstream/'+encodeURIComponent(ref),{attempts:2,timeout:12000})
+# SCRIPT     const r=result.releases?.find(r=>r.timestamp>0&&r.version&&(!r.type||r.type==='stable'))
+# SCRIPT     if(r)store(key(repo),{version:text(r.version,75),storeDate:date(r.timestamp*1000)})
+# SCRIPT    }catch(e){warn('flat',repo,e)}
+# SCRIPT    await delay(300)
+# SCRIPT   }
+# SCRIPT  }
+# SCRIPT  for(const [kind] of sites){
+# SCRIPT   if(!daily(kind))continue
+# SCRIPT   try{await ({fd:android,ios:apple,flat:linux})[kind]()}catch(e){warn(kind,null,e)}
+# SCRIPT   const pool=byKind(kind)
+# SCRIPT   const success=pool.filter(x=>data[key(x.repo)].storeAt===now).length
+# SCRIPT   report[kind]={ok:success,total:pool.length}
+# SCRIPT   if(success>=pool.length*.95)last[kind]=now
+# SCRIPT  }
+# SCRIPT 
+# SCRIPT 
+# SCRIPT  if(daily('discovery')){
+# SCRIPT   try{
+# SCRIPT    const after=date(Date.now()-180*DAY)
+# SCRIPT    const results={items:[]}
+# SCRIPT    for(const topic of ['desktop-app','android-app','macos-app','windows-app']){
+# SCRIPT     const r=await gh('search/repositories?per_page=30&sort=stars&order=desc&q='+encodeURIComponent('created:>='+after+' archived:false fork:false stars:>=80 topic:'+topic))
+# SCRIPT     results.items.push(...r.items||[])
+# SCRIPT    }
+# SCRIPT    let attempts=0
+# SCRIPT    for(const r of results.items||[]){
+# SCRIPT     if(attempts>=14||newCount>=12)break
+# SCRIPT     if(!safeRepo(r.full_name)||records.has(key(r.full_name))||!r.license?.spdx_id||r.license.spdx_id==='NOASSERTION'||r.fork||r.archived)continue
+# SCRIPT     const source=[r.name,r.description,...(r.topics||[])].join(' ')
+# SCRIPT     if(unsuitable.test(source))continue
+# SCRIPT     const description=describe(source)
+# SCRIPT     if(!description)continue
+# SCRIPT     attempts++
+# SCRIPT     try{
+# SCRIPT      const row=releaseData(r.full_name,await gh('repos/'+r.full_name+'/releases?per_page=8'))
+# SCRIPT      const os=row&&inferOS(row.assets)
+# SCRIPT      if(!os)continue
+# SCRIPT      const desc=/[一-龥]{4}/.test(r.description||'')&&!/https?:/.test(r.description)?text(r.description):description.desc+'。'
+# SCRIPT      discover(r.full_name,{...description,name:text(r.name,60),os,desc,license:text(r.license.spdx_id,48)},{...row,releaseAt:now,stars:r.stargazers_count,pushed:date(r.pushed_at)})
+# SCRIPT     }catch(e){warn('discovery',r.full_name,e)}
+# SCRIPT    }
+# SCRIPT    if(results.items)last.discovery=now
+# SCRIPT   }catch(e){warn('discovery',null,e)}
+# SCRIPT  }
+# SCRIPT  const list=[...records.values()]
+# SCRIPT  // One flat GraphQL query per 25 projects. REST has an independent quota.
+# SCRIPT  let gqlFailures=0
+# SCRIPT  for(const group of batches(list,25)){
+# SCRIPT   if(gqlFailures>=3)break
+# SCRIPT   const fields=group.map(({repo},i)=>{
+# SCRIPT    const [owner,name]=repo.split('/')
+# SCRIPT    return 'r'+i+':repository(owner:'+JSON.stringify(owner)+',name:'+JSON.stringify(name)+'){nameWithOwner stargazerCount pushedAt isArchived isDisabled isPrivate}'
+# SCRIPT   }).join('\n')
+# SCRIPT   try{
+# SCRIPT    const r=await gh('graphql',{body:{query:'query { '+fields+' rateLimit { remaining } }'}})
+# SCRIPT    if(!r.data||!group.some((_,i)=>r.data['r'+i]))throw Error('no data')
+# SCRIPT    group.forEach(({repo},i)=>{
+# SCRIPT     const info=r.data['r'+i],x=data[key(repo)]
+# SCRIPT     if(!info||info.isPrivate||!num(info.stargazerCount)){warn('repo',repo);return}
+# SCRIPT     Object.assign(x,{stars:info.stargazerCount,pushed:info.pushedAt?date(info.pushedAt):'',archived:!!info.isArchived,disabled:!!info.isDisabled,metaAt:now})
+# SCRIPT     if(safeRepo(info.nameWithOwner)&&key(info.nameWithOwner)!==key(repo))x.renamed=info.nameWithOwner
+# SCRIPT     else delete x.renamed
+# SCRIPT    })
+# SCRIPT    gqlFailures=0
+# SCRIPT    if(r.data.rateLimit?.remaining===0)break
+# SCRIPT   }catch(e){warn('graphql',null,e);gqlFailures++}
+# SCRIPT  }
+# SCRIPT  const oldest=field=>(a,b)=>String(data[key(a.repo)][field]||'').localeCompare(data[key(b.repo)][field]||'')
+# SCRIPT  const available=list.filter(r=>!data[key(r.repo)].disabled&&!data[key(r.repo)].renamed)
+# SCRIPT  const releaseTargets=available.filter(r=>r.kind==='gh').sort(oldest('releaseAt'))
+# SCRIPT  for(const {repo} of releaseTargets){
+# SCRIPT   const x=data[key(repo)]
+# SCRIPT   if(x.releaseAt===now)continue
+# SCRIPT   if(used>650||stopped.has('rest'))break
+# SCRIPT   try{
+# SCRIPT    const rows=await gh('repos/'+repo+'/releases?per_page=8')
+# SCRIPT    const good=releaseData(repo,rows)
+# SCRIPT    if(good&&(!x.releases?.length||x.releases[0].d<=good.releases[0].d))Object.assign(x,good)
+# SCRIPT    else if(good){warn('rollback',repo);continue}
+# SCRIPT    else if(Array.isArray(rows)&&!rows.length){x.assets=[];x.releases=[]}
+# SCRIPT    x.releaseAt=now
+# SCRIPT   }catch(e){warn('releases',repo,e)}
+# SCRIPT  }
+# SCRIPT  // A graph outage must never wipe the previous catalogue.
+# SCRIPT  for(const {repo} of list.filter(r=>data[key(r.repo)].metaAt!==now).sort(oldest('metaAt'))){
+# SCRIPT   if(used>=475||stopped.has('rest'))break
+# SCRIPT   try{
+# SCRIPT    const r=await gh('repos/'+repo)
+# SCRIPT    if(!r.private&&num(r.stargazers_count))Object.assign(data[key(repo)],{stars:r.stargazers_count,pushed:date(r.pushed_at),archived:!!r.archived,disabled:!!r.disabled,metaAt:now})
+# SCRIPT   }catch(e){warn('repo',repo,e)}
+# SCRIPT  }
+# SCRIPT  const priority=available.filter(r=>data[key(r.repo)].histAt?.slice(0,10)!==day).sort(oldest('histAt'))
+# SCRIPT  let budget=Math.min(limit,905-used)
+# SCRIPT  for(const {repo} of priority){
+# SCRIPT   if(stopped.has('rest')||budget--<=0)break
+# SCRIPT   try{
+# SCRIPT    const a=await gh('repos/'+repo+'/stargazers/history')
+# SCRIPT    const x=data[key(repo)]
+# SCRIPT    if(!Array.isArray(a))throw Error('invalid history')
+# SCRIPT    if(a.length===30&&(!x.hist||x.hist.length<53)&&!x.backfilled&&budget>0){
+# SCRIPT     budget--
+# SCRIPT     try{const rest=await gh('repos/'+repo+'/stargazers/history?page=2');if(Array.isArray(rest)){a.push(...rest);x.backfilled=true}}catch(e){warn('backfill',repo,e)}
+# SCRIPT    }
+# SCRIPT    x.hist=mergeWeeks(x.hist,a)
+# SCRIPT    x.histAt=now
+# SCRIPT   }catch(e){warn('history',repo,e)}
+# SCRIPT  }
+# SCRIPT  // Only check the manually supplied HTTPS home pages. Never follow redirects to arbitrary networks.
+# SCRIPT  for(const {repo,ref} of byKind('gh')){
+# SCRIPT   if(!/^https:\/\/[a-z][a-z0-9.-]*\.[a-z]{2,}\//i.test(ref))continue
+# SCRIPT   const x=data[key(repo)]
+# SCRIPT   if(hoursSince(x.linkAt)<168)continue
+# SCRIPT   try{
+# SCRIPT    const code=await request(ref,{head:true,attempts:1,timeout:8000})
+# SCRIPT    if([404,410].includes(code)||code>=200&&code<400){x.linkCode=code;x.linkAt=now}
+# SCRIPT    else warn('link',repo,{code})
+# SCRIPT   }catch(e){warn('link',repo,e)}
+# SCRIPT  }
+# SCRIPT  const count=(pool,field)=>({total:pool.length,ok:pool.filter(r=>data[key(r.repo)][field]===now).length})
+# SCRIPT  report.github=count(list,'metaAt')
+# SCRIPT  report.release=count(releaseTargets,'releaseAt')
+# SCRIPT  report.history=count(list,'histAt')
+# SCRIPT  const recent=Object.values(data).filter(x=>hoursSince(x.histAt)<=26).length
+# SCRIPT  const stores=Object.values(data).filter(x=>hoursSince(x.storeAt)<=30).length
+# SCRIPT  const badLinks=Object.values(data).filter(x=>[404,410].includes(x.linkCode)).length
+# SCRIPT  const meta={at:now,report,last,stores,storeTotal:list.filter(x=>x.kind!=='gh').length,recent,newCount,badLinks,issues:warnings,restCalls:used}
+# SCRIPT  return {schema:1,items:data,...meta}
+# SCRIPT }
+# SCRIPT function validate(next,old={}){
+# SCRIPT  const n=next.report.github.total
+# SCRIPT  if(n<seed.length||Object.keys(next.items).length<n||seed.some(([repo])=>!next.items[key(repo)]))throw Error('Partial catalogue was not published')
+# SCRIPT  if(next.report.github.ok<n*.85)throw Error('Insufficient repository coverage. Retain the previous snapshot.')
+# SCRIPT  if(Object.keys(old.items||{}).some(k=>!Object.hasOwn(next.items,k)))throw Error('Lost an existing item')
+# SCRIPT  return true
+# SCRIPT }
+# SCRIPT function materialize(next){
+# SCRIPT  const out=structuredClone(next)
+# SCRIPT  for(const x of Object.values(out.items))delete x.backfilled
+# SCRIPT  return out
+# SCRIPT }
+# SCRIPT if(require.main===module)(async()=>{
+# SCRIPT  const path='data/latest.json'
+# SCRIPT  const old=fs.existsSync(path)?JSON.parse(fs.readFileSync(path,'utf8')):{}
+# SCRIPT  const next=await run({old})
+# SCRIPT  const {items,...report}=next
+# SCRIPT  console.log(JSON.stringify(report,null,2))
+# SCRIPT  if(process.env.GITHUB_STEP_SUMMARY)fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+# SCRIPT    '### 开源好物 · '+next.at+'\n\n'+Object.entries(next.report).map(([k,v])=>'- '+k+'　'+v.ok+' / '+v.total).join('\n')+
+# SCRIPT    '\n- 最近 26 小时有增星记录的仓库　'+next.recent+'\n- 最近 30 小时有版本记录的商店条目　'+next.stores+'\n- 本轮新增　'+next.newCount+'\n')
+# SCRIPT  validate(next,old)
+# SCRIPT  fs.mkdirSync('data',{recursive:true})
+# SCRIPT  fs.writeFileSync(path+'.tmp',JSON.stringify(next)+'\n')
+# SCRIPT  fs.renameSync(path+'.tmp',path)
+# SCRIPT  fs.writeFileSync('data/status.json',JSON.stringify(report,null,2)+'\n')
+# SCRIPT })().catch(e=>{console.error(e.message);process.exitCode=1})
+# SCRIPT module.exports={run,validate,mergeWeeks,releaseData,describe,latestFd,seed,materialize}
+# SEED [
+# SEED ["localsend/localsend","gh","https://localsend.org/zh-CN/download"],
+# SEED ["obsproject/obs-studio","gh","https://obsproject.com/zh-cn/download"],
+# SEED ["rustdesk/rustdesk","gh","https://rustdesk.com/zh-cn/"],
+# SEED ["microsoft/PowerToys","gh","https://learn.microsoft.com/zh-cn/windows/powertoys/install"],
+# SEED ["ShareX/ShareX","gh","https://getsharex.com/downloads"],
+# SEED ["Genymobile/scrcpy","gh",""],
+# SEED ["immich-app/immich","gh","https://immich.app/download"],
+# SEED ["siyuan-note/siyuan","gh","https://b3log.org/siyuan/download.html"],
+# SEED ["Stirling-Tools/Stirling-PDF","gh","https://www.stirlingpdf.com/"],
+# SEED ["GopeedLab/gopeed","gh","https://gopeed.com/zh-CN"],
+# SEED ["laurent22/joplin","gh","https://joplinapp.org/help/install/"],
+# SEED ["KeePassXReboot/keepassxc","gh","https://keepassxc.org/download/"],
+# SEED ["komi-store/komi-store","gh","https://komistore.app/download/"],
+# SEED ["TeamNewPipe/NewPipe","gh","https://newpipe.net/#download"],
+# SEED ["ollama/ollama","gh","https://ollama.com/download"],
+# SEED ["microsoft/terminal","gh",""],
+# SEED ["upscayl/upscayl","gh","https://upscayl.org/download"],
+# SEED ["lively-community/lively","gh","https://www.rocksdanister.com/lively/"],
+# SEED ["p0deje/Maccy","gh","https://maccy.app/"],
+# SEED ["Zackriya-Solutions/meetily","gh","https://meetily.ai/"],
+# SEED ["CherryHQ/cherry-studio","gh","https://www.cherry-ai.com/download"],
+# SEED ["T8RIN/ImageToolbox","gh",""],
+# SEED ["ankidroid/Anki-Android","gh","https://ankidroid.org/"],
+# SEED ["webadderallorg/Recordly","gh",""],
+# SEED ["mifi/lossless-cut","gh","https://mifi.no/losslesscut/"],
+# SEED ["team-spotube/spotube","gh",""],
+# SEED ["iina/iina","gh","https://iina.io/download/"],
+# SEED ["Flow-Launcher/Flow.Launcher","gh","https://www.flowlauncher.com/"],
+# SEED ["tisfeng/Easydict","gh",""],
+# SEED ["iSoron/uhabits","gh","https://loophabits.org/"],
+# SEED ["pbatard/rufus","gh","https://rufus.ie/zh/"],
+# SEED ["OpenWhispr/openwhispr","gh",""],
+# SEED ["KDE/krita","gh","https://krita.org/zh-cn/download/"],
+# SEED ["GNOME/gimp","gh","https://www.gimp.org/downloads/"],
+# SEED ["videolan/vlc","gh","https://www.videolan.org/vlc/"],
+# SEED ["mltframework/shotcut","gh","https://shotcut.org/download/"],
+# SEED ["Audacity/audacity","gh","https://www.audacityteam.org/download/"],
+# SEED ["HandBrake/HandBrake","gh","https://handbrake.fr/downloads.php"],
+# SEED ["KDE/kdenlive","gh","https://kdenlive.org/download/"],
+# SEED ["bitwarden/clients","gh","https://bitwarden.com/download/"],
+# SEED ["syncthing/syncthing","gh","https://syncthing.net/downloads/"],
+# SEED ["FreeTubeApp/FreeTube","gh","https://freetubeapp.io/#download"],
+# SEED ["Anuken/Mindustry","gh","https://mindustrygame.github.io/"],
+# SEED ["OpenTTD/OpenTTD","gh","https://www.openttd.org/downloads/openttd-releases/latest"],
+# SEED ["files-community/Files","gh","https://files.community/download"],
+# SEED ["BleachBit/bleachbit","gh","https://www.bleachbit.org/download"],
+# SEED ["qarmin/czkawka","gh",""],
+# SEED ["KDE/kdeconnect-kde","gh","https://kdeconnect.kde.org/download.html"],
+# SEED ["deskflow/deskflow","gh",""],
+# SEED ["KDE/okular","gh","https://okular.kde.org/download/"],
+# SEED ["inkscape/inkscape","gh","https://inkscape.org/release/"],
+# SEED ["blender/blender","gh","https://www.blender.org/download/"],
+# SEED ["musescore/MuseScore","gh","https://musescore.org/zh-hans/download"],
+# SEED ["kovidgoyal/calibre","gh","https://calibre-ebook.com/download"],
+# SEED ["ONLYOFFICE/DesktopEditors","gh","https://www.onlyoffice.com/download-desktop.aspx"],
+# SEED ["sumatrapdfreader/sumatrapdf","gh","https://www.sumatrapdfreader.org/download-free-pdf-viewer"],
+# SEED ["ventoy/Ventoy","gh","https://www.ventoy.net/cn/download.html"],
+# SEED ["marktext/marktext","gh",""],
+# SEED ["sxyazi/yazi","gh","https://yazi-rs.github.io/docs/installation/"],
+# SEED ["GyulyVGC/sniffnet","gh","https://sniffnet.net/download/"],
+# SEED ["exelban/stats","gh",""],
+# SEED ["TriliumNext/Trilium","gh",""],
+# SEED ["utmapp/UTM","gh","https://getutm.app/"],
+# SEED ["FreeCAD/FreeCAD","gh","https://www.freecad.org/downloads.php"],
+# SEED ["MonitorControl/MonitorControl","gh",""],
+# SEED ["qier222/YesPlayMusic","gh",""],
+# SEED ["barry-ran/QtScrcpy","gh",""],
+# SEED ["ente/ente","gh","https://ente.io/download/"],
+# SEED ["Devolutions/UniGetUI","gh",""],
+# SEED ["ayangweb/BongoCat","gh",""],
+# SEED ["super-productivity/super-productivity","gh","https://super-productivity.com/"],
+# SEED ["BCUninstaller/Bulk-Crap-Uninstaller","gh","https://www.bcuninstaller.com/"],
+# SEED ["ImranR98/Obtainium","gh","https://obtainium.imranr.dev/"],
+# SEED ["bggRGjQaUbCoE/PiliPlus","gh",""],
+# SEED ["amir1376/ab-download-manager","gh","https://abdownloadmanager.com/"],
+# SEED ["wulkano/Kap","gh","https://getkap.co/"],
+# SEED ["kyleneideck/BackgroundMusic","gh",""],
+# SEED ["Foundry376/Mailspring","gh","https://www.getmailspring.com/download"],
+# SEED ["alam00000/bentopdf","gh","https://bentopdf.com/"],
+# SEED ["OpenRCT2/OpenRCT2","gh","https://openrct2.org/downloads"],
+# SEED ["thunderbird/thunderbird-android","gh","https://www.thunderbird.net/en-US/mobile/"],
+# SEED ["Zettlr/Zettlr","gh",""],
+# SEED ["beemdevelopment/Aegis","gh","https://getaegis.app/"],
+# SEED ["divamgupta/diffusionbee-stable-diffusion-ui","gh","https://diffusionbee.com/download"],
+# SEED ["Heroic-Games-Launcher/HeroicGamesLauncher","gh","https://heroicgameslauncher.com/downloads"],
+# SEED ["yairm210/Unciv","gh",""],
+# SEED ["niedev/RTranslator","gh",""],
+# SEED ["tonyantony300/dashbeam","gh",""],
+# SEED ["lutris/lutris","gh","https://lutris.net/downloads/"],
+# SEED ["wealthfolio/wealthfolio","gh","https://wealthfolio.app/"],
+# SEED ["AutoDarkMode/Windows-Auto-Night-Mode","gh",""],
+# SEED ["yang991178/fluent-reader","gh",""],
+# SEED ["xanderfrangos/twinkle-tray","gh","https://twinkletray.com/"],
+# SEED ["WinMerge/winmerge","gh","https://winmerge.org/downloads/"],
+# SEED ["tw93/MiaoYan","gh",""],
+# SEED ["moonlight-stream/moonlight-android","gh","https://moonlight-stream.org/"],
+# SEED ["mpv-android/mpv-android","gh",""],
+# SEED ["keymapperorg/KeyMapper","gh",""],
+# SEED ["ZhuJHua/moodiary","gh",""],
+# SEED ["clementwzk/OpenCalc","gh",""],
+# SEED ["pynicolas/FairScan","gh",""],
+# SEED ["akaMrNagar/Mindful","gh",""],
+# SEED ["alacritty/alacritty","gh",""],
+# SEED ["PowerShell/PowerShell","gh",""],
+# SEED ["Homebrew/brew","gh",""],
+# SEED ["walidboulanouar/freefall","gh",""],
+# SEED ["KnifeLemon/Filee","gh",""],
+# SEED ["brave/brave-browser","gh",""],
+# SEED ["yorukot/superfile","gh",""],
+# SEED ["gelenmedya/rustyfiles","gh",""],
+# SEED ["pqrs-org/Karabiner-Elements","gh",""],
+# SEED ["CodeEditApp/CodeEdit","gh",""],
+# SEED ["wavetermdev/waveterm","gh",""],
+# SEED ["open-ani/animeko","gh",""],
+# SEED ["moonlight-stream/moonlight-qt","gh",""],
+# SEED ["ersinkoc/phonebox","gh",""],
+# SEED ["libracoder/kiri","gh",""],
+# SEED ["eythaann/Seelen-UI","gh",""],
+# SEED ["nukeop/nuclear","gh",""],
+# SEED ["winsiderss/systeminformer","gh",""],
+# SEED ["Termix-SSH/Termix","gh",""],
+# SEED ["consolelabs/hidden","gh",""],
+# SEED ["electerm/electerm","gh",""],
+# SEED ["streetwriters/notesnook","gh",""],
+# SEED ["espanso/espanso","gh",""],
+# SEED ["dail8859/NotepadNext","gh",""],
+# SEED ["altic-dev/FluidVoice","gh",""],
+# SEED ["AutoHotkey/AutoHotkey","gh",""],
+# SEED ["thaw-app/Thaw","gh",""],
+# SEED ["glzr-io/glazewm","gh",""],
+# SEED ["zealdocs/zeal","gh",""],
+# SEED ["viarotel-org/escrcpy","gh",""],
+# SEED ["EKKOLearnAI/ekko-studio","gh",""],
+# SEED ["henrypp/memreduct","gh",""],
+# SEED ["PrismLauncher/PrismLauncher","gh",""],
+# SEED ["mRemoteNG/mRemoteNG","gh",""],
+# SEED ["ramensoftware/windhawk","gh",""],
+# SEED ["jeffvli/feishin","gh",""],
+# SEED ["ronitsingh10/FineTune","gh",""],
+# SEED ["getgridea/gridea","gh",""],
+# SEED ["webtorrent/webtorrent-desktop","gh",""],
+# SEED ["rubickCenter/rubick","gh",""],
+# SEED ["IridiumIO/CompactGUI","gh",""],
+# SEED ["subhra74/xdm","gh",""],
+# SEED ["lollipopkit/ServerBox","gh",""],
+# SEED ["ConEmu/ConEmu","gh",""],
+# SEED ["insidegui/VirtualBuddy","gh",""],
+# SEED ["milanvarady/Applite","gh",""],
+# SEED ["TableProApp/TablePro","gh",""],
+# SEED ["1Remote/1Remote","gh",""],
+# SEED ["TechUnRestricted/WinDiskWriter","gh",""],
+# SEED ["f/textream","gh",""],
+# SEED ["widelands/widelands","gh",""],
+# SEED ["Taiko2k/Tauon","gh",""],
+# SEED ["drl990114/MarkFlowy","gh",""],
+# SEED ["jithin-sabu/purge-app","gh",""],
+# SEED ["ransome1/sleek","gh",""],
+# SEED ["Taiizor/Sucrose","gh",""],
+# SEED ["kizuna-ai-lab/sokuji","gh",""],
+# SEED ["Beaver-Notes/Beaver-Notes","gh",""],
+# SEED ["okooo5km/HiPixel","gh",""],
+# SEED ["AlexandrosGounis/pdfx","gh",""],
+# SEED ["juzzlin/Heimer","gh",""],
+# SEED ["homelab-00/TranscriptionSuite","gh",""],
+# SEED ["ad-si/Perspec","gh",""],
+# SEED ["HerRei/local-upscale","gh",""],
+# SEED ["whyboris/Video-Hub-App","gh",""],
+# SEED ["ferraridamiano/ConverterNOW","gh",""],
+# SEED ["One-Clip/OneClip","gh",""],
+# SEED ["ish-app/ish","ios","1436902243"],
+# SEED ["mozilla-mobile/firefox-ios","ios","989804926"],
+# SEED ["brave/brave-ios","ios","1052879175"],
+# SEED ["signalapp/Signal-iOS","ios","874139669"],
+# SEED ["TelegramMessenger/Telegram-iOS","ios","686449807"],
+# SEED ["mozilla-mobile/focus-ios","ios","1055677337"],
+# SEED ["RocketChat/Rocket.Chat.iOS","ios","1148741252"],
+# SEED ["wordpress-mobile/WordPress-iOS","ios","335703880"],
+# SEED ["wikimedia/wikipedia-ios","ios","324715238"],
+# SEED ["duckduckgo/ios","ios","663592361"],
+# SEED ["freeotp/freeotp-ios","ios","872559395"],
+# SEED ["WireGuard/wireguard-apple","ios","1441195209"],
+# SEED ["hrydgard/ppsspp","ios","6496972903"],
+# SEED ["libretro/RetroArch","ios","6499539433"],
+# SEED ["artsy/eigen","ios","703796080"],
+# SEED ["xbmc/xbmc","ios","520480364"],
+# SEED ["organicmaps/organicmaps","ios","1567437057"],
+# SEED ["tutao/tutanota","ios","922429609"],
+# SEED ["blinksh/blink","ios","1594898306"],
+# SEED ["osmandapp/Osmand","ios","934850257"],
+# SEED ["element-hq/element-ios","ios","1083446067"],
+# SEED ["element-hq/element-x-ios","ios","1631335820"],
+# SEED ["HabitRPG/habitica-ios","ios","994882113"],
+# SEED ["automattic/simplenote-ios","ios","289429962"],
+# SEED ["glushchenko/fsnotes","ios","1346501102"],
+# SEED ["0xCUB3/wBlock","ios","6746388723"],
+# SEED ["nextcloud/ios","ios","1125420102"],
+# SEED ["home-assistant/iOS","ios","1099568401"],
+# SEED ["TortugaPower/BookPlayer","ios","1138219998"],
+# SEED ["AudioKit/AudioKitSynthOne","ios","1371050497"],
+# SEED ["keepassium/KeePassium","ios","1435127111"],
+# SEED ["AdguardTeam/AdguardForiOS","ios","1047223162"],
+# SEED ["AndrewBennet/ReadingListV1","ios","1217139955"],
+# SEED ["Ranchero-Software/NetNewsWire","ios","1480640210"],
+# SEED ["holzschu/a-shell","ios","1473805438"],
+# SEED ["strongbox-password-safe/Strongbox","ios","897283731"],
+# SEED ["arthurhammer/FrameGrabber","ios","1434703541"],
+# SEED ["jitsi/jitsi-meet","ios","1165103905"],
+# SEED ["mattermost/mattermost-mobile","ios","1257222717"],
+# SEED ["moonlight-stream/moonlight-ios","ios","1000551566"],
+# SEED ["openfoodfacts/openfoodfacts-ios","ios","588797948"],
+# SEED ["ProtonMail/ios-mail","ios","979659905"],
+# SEED ["timfraedrich/OutRun","ios","1477511092"],
+# SEED ["oblador/hush","ios","1544743900"],
+# SEED ["arnoappenzeller/PiPifier","ios","1234771095"],
+# SEED ["vincode-io/Zavala","ios","1546457750"],
+# SEED ["mastodon/mastodon-ios","ios","1571998974"],
+# SEED ["Automattic/pocket-casts-ios","ios","414834813"],
+# SEED ["xpavle00/Habo","ios","1670223360"],
+# SEED ["yoyofr/rewamp-app","flat","app.rewamp.Rewamp"],
+# SEED ["tazihad/bengal-download-manager","flat","bd.com.zihad.BengalDownloadManager"],
+# SEED ["lyswhut/lx-music-desktop","flat","cn.toside.lxmusic.lx-music-desktop"],
+# SEED ["LoadingByte/cinecred","flat","com.cinecred.cinecred"],
+# SEED ["Robert-Stackflow/CloudOTP","flat","com.cloudchewie.cloudotp"],
+# SEED ["fafarunner/fafarunner","flat","com.fafarunner.FaFaRunner"],
+# SEED ["flxzt/rnote","flat","com.github.flxzt.rnote"],
+# SEED ["gmg137/netease-cloud-music-gtk","flat","com.github.gmg137.netease-cloud-music-gtk"],
+# SEED ["tenderowl/frog","flat","com.github.tenderowl.frog"],
+# SEED ["picguard/picguard","flat","com.kjxbyz.PicGuard"],
+# SEED ["rafaelmardojai/forge-sparks","flat","com.mardojai.ForgeSparks"],
+# SEED ["poppingmoon/aria","flat","com.poppingmoon.aria"],
+# SEED ["rafaelmardojai/share-preview","flat","com.rafaelmardojai.SharePreview"],
+# SEED ["rafaelmardojai/webfont-kit-generator","flat","com.rafaelmardojai.WebfontKitGenerator"],
+# SEED ["luleyleo/clapgrep","flat","de.leopoldluley.Clapgrep"],
+# SEED ["cosmic-utils/tweaks","flat","dev.edfloreshz.CosmicTweaks"],
+# SEED ["danirod/cartero","flat","es.danirod.Cartero"],
+# SEED ["JumpLink/Learn6502","flat","eu.jumplink.Learn6502"],
+# SEED ["Archeb/opentrace","flat","io.github.Archeb.opentrace"],
+# SEED ["Foldex/AdwSteamGtk","flat","io.github.Foldex.AdwSteamGtk"],
+# SEED ["Icalingua-plus-plus/Icalingua-plus-plus","flat","io.github.Icalingua.Icalingua"],
+# SEED ["KangLin/RabbitRemoteControl","flat","io.github.KangLin.RabbitRemoteControl"],
+# SEED ["KangLin/SerialPortAssistant","flat","io.github.KangLin.SerialPortAssistant"],
+# SEED ["Predidit/Kazumi","flat","io.github.Predidit.Kazumi"],
+# SEED ["Qalculate/qalculate-qt","flat","io.github.Qalculate.qalculate-qt"],
+# SEED ["bigbigmdm/IMSProg","flat","io.github.bigbigmdm.imsprog"],
+# SEED ["cosmic-utils/cosmic-ext-camera","flat","io.github.cosmic_utils.camera"],
+# SEED ["fizzyizzy05/binary","flat","io.github.fizzyizzy05.binary"],
+# SEED ["flattool/ignition","flat","io.github.flattool.Ignition"],
+# SEED ["flattool/warehouse","flat","io.github.flattool.Warehouse.desktop"],
+# SEED ["fm-elpac/pmim-ibus","flat","io.github.fm_elpac.pmim_ibus"],
+# SEED ["foldynl/QLog","flat","io.github.foldynl.QLog"],
+# SEED ["glaumar/QRookie","flat","io.github.glaumar.QRookie"],
+# SEED ["hkdb/aerion","flat","io.github.hkdb.Aerion"],
+# SEED ["ideveCore/valuta","flat","io.github.idevecore.Valuta"],
+# SEED ["moooossee/moose","flat","io.github.moooossee.Moose"],
+# SEED ["Nokse22/ascii-draw","flat","io.github.nokse22.asciidraw"],
+# SEED ["noobping/keycord","flat","io.github.noobping.keycord"],
+# SEED ["nozwock/packet","flat","io.github.nozwock.Packet"],
+# SEED ["q962/ClipboardServer","flat","io.github.q962.ClipboardServer"],
+# SEED ["q962/PictureWindow","flat","io.github.q962.PictureWindow"],
+# SEED ["gdm-settings/gdm-settings","flat","io.github.realmazharhussain.GdmSettings"],
+# SEED ["SeaDve/Breathing","flat","io.github.seadve.Breathing"],
+# SEED ["SeaDve/Kooha","flat","io.github.seadve.Kooha"],
+# SEED ["SeaDve/Mousai","flat","io.github.seadve.Mousai"],
+# SEED ["sepehr-rs/Sudoku","flat","io.github.sepehr_rs.Sudoku"],
+# SEED ["EasyKiconverter/EasyKiConverter","flat","io.github.tangsangsimida.easykiconverter"],
+# SEED ["trufae/parla","flat","io.github.trufae.Parla"],
+# SEED ["vikdevelop/SaveDesktop","flat","io.github.vikdevelop.SaveDesktop"],
+# SEED ["wanglin2/mind-map","flat","io.github.wanglin2.mind-map"],
+# SEED ["webcamoid/webcamoid","flat","io.github.webcamoid.Webcamoid"],
+# SEED ["wh201906/SerialTest","flat","io.github.wh201906.serialtest"],
+# SEED ["YUCLing/open-orpheus","flat","io.github.yucling.open-orpheus"],
+# SEED ["nonbili/meron","flat","jp.nonbili.meron"],
+# SEED ["retext-project/retext","flat","me.mitya57.ReText"],
+# SEED ["makoni/actioneer-gtk","flat","me.spaceinbox.actioneer"],
+# SEED ["tsukinaha/tsukimi","flat","moe.tsuna.tsukimi"],
+# SEED ["BLumia/pineapple-notepad","flat","net.blumia.pineapple-notepad"],
+# SEED ["BLumia/pineapple-pictures","flat","net.blumia.pineapple-pictures"],
+# SEED ["BLumia/pineapple-steam-recording-exporter","flat","net.blumia.pineapple-steam-recording-exporter"],
+# SEED ["casimir/frigoligo","flat","net.casimirlab.frigoligo"],
+# SEED ["Jinjinov/OpenHabitTracker","flat","net.openhabittracker.OpenHabitTracker"],
+# SEED ["supertuxkart/stk-code","flat","net.supertuxkart.SuperTuxKart"],
+# SEED ["Ardour/ardour","flat","org.ardour.Ardour"],
+# SEED ["cosmic-utils/enroll","flat","org.cosmic_utils.enroll"],
+# SEED ["sponsors/g-fb","flat","org.kde.hana"],
+# SEED ["moneymanagerex/moneymanagerex","flat","org.moneymanagerex.MMEX"],
+# SEED ["mozilla-mobile/mozilla-vpn-client","flat","org.mozilla.vpn"],
+# SEED ["qgis/QGIS","flat","org.qgis.qgis"],
+# SEED ["barebaric/rayforge","flat","org.rayforge.rayforge"],
+# SEED ["Stellarium/stellarium","flat","org.stellarium.Stellarium"],
+# SEED ["TeXworks/texworks","flat","org.tug.texworks"],
+# SEED ["koreader/koreader","flat","rocks.koreader.KOReader"],
+# SEED ["ruffle-rs/ruffle","flat","rs.ruffle.Ruffle"],
+# SEED ["brezerk/q4wine","flat","ua.org.brezblock.q4wine"],
+# SEED ["Local1stDotApp/XFiles","fd","app.local1st.files"],
+# SEED ["maxwhipw/marmalade-stt-android","fd","app.marmalade.stt"],
+# SEED ["IamAndelib/Tally-android","fd","app.tally.expenses"],
+# SEED ["AbhinavXT/debforge","fd","com.abhinavxt.debforge"],
+# SEED ["norsehorse-dev/AgePonyAndroid","fd","com.agepony.app"],
+# SEED ["an1ndra/Messages","fd","com.anindra.messages"],
+# SEED ["brandonp2412/BeatBridge","fd","com.beatbridge"],
+# SEED ["brandonp2412/BlockDrop","fd","com.blockdrop.game"],
+# SEED ["backmeupplz/meshtastic-plus","fd","com.borodutch.meshplus"],
+# SEED ["FreeRDP/FreeRDP","fd","com.freerdp.afreerdp"],
+# SEED ["handewo/neon","fd","com.github.handewo.neon"],
+# SEED ["Guiforge/bati","fd","com.guiforge.bati"],
+# SEED ["Chiu-xaH/HFUT-Schedule","fd","com.hfut.schedule"],
+# SEED ["SimonSchubert/Braincup","fd","com.inspiredandroid.braincup"],
+# SEED ["SimonSchubert/Kai","fd","com.inspiredandroid.kai"],
+# SEED ["plainhub/plain-app","fd","com.ismartcoding.plain"],
+# SEED ["ximeiorg/Xime","fd","com.kingzcheung.xime"],
+# SEED ["Limecore-Studio/limelog","fd","com.limecore.workouttracker"],
+# SEED ["P6g9YHK6/Miroir","fd","com.miroir"],
+# SEED ["moneymanagerex/android-money-manager-ex","fd","com.money.manager.ex"],
+# SEED ["darriousliu/PiPixiv","fd","com.mrl.pixiv"],
+# SEED ["nextcloud/android","fd","com.nextcloud.android.beta"],
+# SEED ["evilbunny2008/MX3ButtonMapper","fd","com.odiousapps.mx3buttonmapper"],
+# SEED ["evilbunny2008/MX3Launcher","fd","com.odiousapps.mx3launcher"],
+# SEED ["rozPierog/Cofi","fd","com.omelan.cofi"],
+# SEED ["plhery/peek-delivery-tracker","fd","com.plhery.peekdeliverytracker"],
+# SEED ["MihrabHQ/Mihrab","fd","com.prayer_times"],
+# SEED ["brandonp2412/Flex","fd","com.presley.flexify"],
+# SEED ["santirodriguez/CountAway","fd","com.santiagorodriguez.countaway"],
+# SEED ["tanujnotes/Supernova","fd","com.supernova.launcher"],
+# SEED ["leon-cleaning-services/leon","fd","com.svenjacobs.app.leon"],
+# SEED ["TrebuchetDynamics/flutter-fractal-forge","fd","com.trebuchetdynamics.fractal.forge"],
+# SEED ["juha-h/baresip-studio","fd","com.tutpro.baresip"],
+# SEED ["dev2ex/twig","fd","com.twig.app"],
+# SEED ["gergelyvagujhelyi/CalculatorM3","fd","com.vagujhelyigergely.calculatorm3"],
+# SEED ["weenas/castbay","fd","com.weenas.castbay"],
+# SEED ["Ironship/WordHunter","fd","com.wordhunter.pocket"],
+# SEED ["shareven/parcel","fd","com.xxxx.parcel"],
+# SEED ["thefraggle/mapflip","fd","de.goork.mapflip"],
+# SEED ["m00sfett/KeepADB","fd","de.hohnepeople.keepadb"],
+# SEED ["markusfisch/BinaryEye","fd","de.markusfisch.android.binaryeye"],
+# SEED ["clementine-player/Android-Remote","fd","de.qspool.clementineremote"],
+# SEED ["LinwoodDev/Butterfly","fd","dev.linwood.butterfly"],
+# SEED ["axichat/axichat","fd","im.axi.axichat"],
+# SEED ["EventFahrplan/EventFahrplan","fd","info.metadude.android.congress.schedule"],
+# SEED ["calca/caravella","fd","io.caravella.egm"],
+# SEED ["BenderBlog/traintime_pda","fd","io.github.benderblog.traintime_pda"],
+# SEED ["choganhq/chogan","fd","io.github.choganhq.chogan"],
+# SEED ["FriesI23/mhabit","fd","io.github.friesi23.mhabit"],
+# SEED ["hddq/restoid","fd","io.github.hddq.restoid"],
+# SEED ["Nikita-sud/latentjam","fd","io.github.nikitasud.latentjam.kmp"],
+# SEED ["WildeBeast2521/kalimory","fd","io.github.wildebeast2521.kalimory"],
+# SEED ["home-assistant/android","fd","io.homeassistant.companion.android.minimal"],
+# SEED ["rh-id/a-news-provider","fd","m.co.rh.id.a_news_provider"],
+# SEED ["AndBible/and-bible","fd","net.bible.android.activity"],
+# SEED ["forkgram/forkgram-classic","fd","org.forkgram.classic"],
+# SEED ["FossifyOrg/Documents","fd","org.fossify.documents"],
+# SEED ["jellyfin/jellyfin-androidtv","fd","org.jellyfin.androidtv"],
+# SEED ["Gamer1120/OpenBanners-overlay","fd","org.openbanners.overlay"],
+# SEED ["openhab/openhab-android","fd","org.openhab.habdroid.beta"],
+# SEED ["pyload/pyload-android","fd","org.pyload.android.client"],
+# SEED ["mpilasy/maripanaTokana","fd","orinasa.njarasoa.maripanatokana"],
+# SEED ["TyphoonEyeOrg/TyphoonEyeAndroid","fd","seamain.org.typhoonEye"],
+# SEED ["GlassOnTin/Haven","fd","sh.haven.app"],
+# SEED ["lollipopkit/flutter_server_box","fd","tech.lolli.toolbox"],
+# SEED ["Hale-MTU/OpenVitals","fd","tech.mmarca.openvitals"],
+# SEED ["Hale-MTU/OpenWatch","fd","tech.mmarca.openwatch"],
+# SEED ["HarlonWang/TrendingAI","fd","whl.trending.ai"],
+# SEED ["opendocument-app/OpenDocument.droid","fd","at.tomtasche.reader"],
+# SEED ["abrensch/brouter","fd","btools.routingapp"],
+# SEED ["Limecore-Studio/StudyDesk","fd","com.StudyDesk.app"],
+# SEED ["jocmp/capyreader","fd","com.capyreader.app"],
+# SEED ["chenxiaolong/BasicSync","fd","com.chiller3.basicsync"],
+# SEED ["chenxiaolong/RSAF","fd","com.chiller3.rsaf"],
+# SEED ["duckduckgo/Android","fd","com.duckduckgo.mobile.android"],
+# SEED ["619dev/ppp-f-droid","fd","com.fm619.paperphoneplus"],
+# SEED ["fr3ts0n/AndrOBD","fd","com.fr3ts0n.ecu.gui.androbd"],
+# SEED ["Futsch1/medTimer","fd","com.futsch1.medtimer"],
+# SEED ["Galaxy-rio/GraceLauncher","fd","com.galaxyrio.gracelauncher"],
+# SEED ["LeanBitLab/LeanType","fd","com.leanbitlab.leantype"],
+# SEED ["Limecore-Studio/nexus-command-center","fd","com.limecore.nexus"],
+# SEED ["mardous/BoomingMusic","fd","com.mardous.booming"],
+# SEED ["AudileTeam/Audile","fd","com.mrsep.musicrecognizer"],
+# SEED ["FellipitoPV/NekoVideo","fd","com.nkls.nekovideo"],
+# SEED ["spacecowboy/Feeder","fd","com.nononsenseapps.feeder"],
+# SEED ["owen282000/life-dashboard-companion-app","fd","com.owen282000.lifedashboard"],
+# SEED ["owncloud/android","fd","com.owncloud.android"],
+# SEED ["phpbg/easysync","fd","com.phpbg.easysync"],
+# SEED ["raulshma/lenscast","fd","com.raulshma.lenscast"],
+# SEED ["vitas/beaconloc","fd","com.samebits.beacon.locator"],
+# SEED ["norsehorse-dev/StegPonyAndroid","fd","com.stegpony.android"],
+# SEED ["xlollx/Trackhop","fd","com.xlollx.songport"],
+# SEED ["MarcusWolschon/osmeditor4android","fd","de.blau.android"],
+# SEED ["doen1el/calibre-web-companion","fd","de.doen1el.calibreWebCompanion"],
+# SEED ["RapidAppCoder/mighty-alarm-clock","fd","de.huttersoft.mightyalarmclock"],
+# SEED ["jenspfahl/hylex","fd","de.jepfa.hyle_x"],
+# SEED ["devkamiki/hostlookup","fd","de.obsp.hostlookup"],
+# SEED ["dima-xd/armbat","fd","dev.armbat"],
+# SEED ["bikram-agarwal/ObtainX","fd","dev.bikram.obtainx"],
+# SEED ["krishnanunnir/vulcan-launcher","fd","dev.vulcanlauncher"],
+# SEED ["M66B/FairEmail","fd","eu.faircode.email"],
+# SEED ["Neamar/KISS","fd","fr.neamar.kiss"],
+# SEED ["GPLaider/KeliBoard","fd","io.github.gplaider.keliboard"],
+# SEED ["quillpad/quillpad","fd","io.github.quillpad"],
+# SEED ["Rino-program/Audio-Visualizer","fd","io.github.rinoprogram.audiovisualizer"],
+# SEED ["itkach/aard2-android","fd","itkach.aard2"],
+# SEED ["rh-id/a-personal-stuff","fd","m.co.rh.id.a_personal_stuff"],
+# SEED ["KafuuNeko/RPClient","fd","me.kafuuneko.rpclient"],
+# SEED ["session-foundation/session-android","fd","network.loki.messenger.fdroid"],
+# SEED ["SeineEloquenz/fosswallet","fd","nz.eloque.foss_wallet"],
+# SEED ["Exodus-Privacy/exodus-android-app","fd","org.eu.exodus_privacy.exodusprivacy"],
+# SEED ["glpi-project/android-inventory-agent","fd","org.glpi.inventory.agent"],
+# SEED ["jimvixx/ShortMessageSecure","fd","org.jimvixx.smsecure"],
+# SEED ["Pygmalion69/OpenTopoMapViewer","fd","org.nitri.opentopo"],
+# SEED ["ooni/probe-multiplatform","fd","org.openobservatory.ooniprobe"],
+# SEED ["woheller69/whoBIRD","fd","org.woheller69.whobird"],
+# SEED ["scubajeff/lespas","fd","site.leos.apps.lespas"],
+# SEED ["hikashop-nicolas/omnitext","fd","app.omnitext"],
+# SEED ["pando85/Android-Password-Store","fd","app.passwordstore.pando85"],
+# SEED ["KafuuNeko/BiliDownload","fd","cc.kafuu.bilidownload"],
+# SEED ["kalarina-bit/Matewave","fd","cc.skysparkle.matewave"],
+# SEED ["AirLyrics/AirLyrics","fd","com.andsi.airlyrics"],
+# SEED ["chmouel/liseur","fd","com.chmouel.liseur"],
+# SEED ["Demizo/Daily_You","fd","com.demizo.daily_you"],
+# SEED ["ELowry/DNSToggle","fd","com.ericlowry.dnstoggle"],
+# SEED ["fearmikey/Vectura-Garage","fd","com.fearmikey.garage"],
+# SEED ["foobnix/LibreraReader","fd","com.foobnix.pro.pdf.reader"],
+# SEED ["researchxxl/syncthing-android","fd","com.github.catfriend1.syncthingfork"],
+# SEED ["h-mdm/hmdm-android","fd","com.hmdm.launcher"],
+# SEED ["kidozh/DiscuzHub","fd","com.kidozh.discuzhub.fdroid"],
+# SEED ["knirirr/BeeCount","fd","com.knirirr.beecount"],
+# SEED ["swisslite/Kryptos","fd","com.kryptos.android"],
+# SEED ["Kunzisoft/KeePassDX","fd","com.kunzisoft.keepass.libre"],
+# SEED ["jeiel85/markleaf-android","fd","com.markleaf.notes"],
+# SEED ["samuelclay/NewsBlur","fd","com.newsblur"],
+# SEED ["norsehorse-dev/PassPonyAndroid","fd","com.passpony.android"],
+# SEED ["ultranity/Pix-EzViewer","fd","com.perol.asdpl.play.pixivez.libre"],
+# SEED ["norsehorse-dev/PGPonyAndroid","fd","com.pgpony.android"],
+# SEED ["pierspad/BetterLauncher","fd","com.pierspad.betterlauncher"],
+# SEED ["brandonp2412/FitBook","fd","com.presley.fit_book"],
+# SEED ["soraiyu/KyuubiMask","fd","com.rtneg.kyuubimask"],
+# SEED ["lihongxi-g/osmium-authenticator","fd","com.safekey.authenticator"],
+# SEED ["haiwen/seadroid","fd","com.seafile.seadroid2"],
+# SEED ["Yubico/yubioath-flutter","fd","com.yubico.yubioath"],
+# SEED ["CriticalMaps/criticalmaps-android","fd","de.stephanlindauer.criticalmaps"],
+# SEED ["streetcomplete/StreetComplete","fd","de.westnordost.streetcomplete"],
+# SEED ["msbluesnow/Cyclauncher","fd","dev.msbs.cyclauncher"],
+# SEED ["AcideFluorhydrique/carrot","fd","io.github.acidefluorhydrique.carrot"],
+# SEED ["AcideFluorhydrique/geminiAssist","fd","io.github.acidefluorhydrique.geminiassist"],
+# SEED ["nextcloud/notes-android","fd","it.niedermann.owncloud.notes"],
+# SEED ["andstatus/game2048","fd","org.andstatus.game2048"],
+# SEED ["connectbot/connectbot","fd","org.connectbot"],
+# SEED ["richsmith/sexytopo","fd","org.hwyl.sexytopo"],
+# SEED ["JohnLines/mediclog","fd","org.paladyn.mediclog"],
+# SEED ["tjysunset/phocid","fd","org.sunsetware.phocid"],
+# SEED ["wikimedia/apps-android-wikipedia","fd","org.wikipedia"],
+# SEED ["woheller69/ttsengine","fd","org.woheller69.ttsengine"],
+# SEED ["XCSoar/XCSoar","fd","org.xcsoar"],
+# SEED ["dongdongbh/Mindwtr","fd","tech.dongdongbh.mindwtr"],
+# SEED ["sunging/MangoSSH","fd","website.sung.mangossh"],
+# SEED ["metiq-xyz/android-app","fd","xyz.metiq"],
+# SEED ["getknit/knit","fd","app.getknit.knit"],
+# SEED ["Hamza417/Peristyle","fd","app.simple.peri"],
+# SEED ["HackMyChurch/aelf-dailyreadings","fd","co.epitre.aelf_lectures"],
+# SEED ["sdex/ActivityManager","fd","com.activitymanager"],
+# SEED ["RisorseArtificiali/anti-vocale","fd","com.antivocale.app"],
+# SEED ["AshkanRafiee/Libre-Contacts-Backup","fd","com.ashkanrafiee.librecontactsbackup"],
+# SEED ["rajendra7169/blazify","fd","com.blazify.music"],
+# SEED ["hushenghao/AndroidEasterEggs","fd","com.dede.android_eggs"],
+# SEED ["Dimowner/AudioRecorder","fd","com.dimowner.audiorecorder"],
+# SEED ["flex3r/DankChat","fd","com.flxrs.dankchat"],
+# SEED ["sky-map-team/stardroid","fd","com.google.android.stardroid"],
+# SEED ["oliexdev/openScale","fd","com.health.openscale"],
+# SEED ["LeenHawk/gproxy","fd","com.leenhawk.gproxy.desktop"],
+# SEED ["nicolasbrailo/VlcFreemote","fd","com.nicolasbrailo.vlcfreemote"],
+# SEED ["dhilipmpms/NovaDial","fd","com.novadial.phone"],
+# SEED ["soraiyu/foxappmemo","fd","com.rtneg.foxappmemo"],
+# SEED ["wangzhishou/OneBox","fd","com.shifenmiao.app"],
+# SEED ["InlitX/streak","fd","com.streak.app"],
+# SEED ["markusfisch/ShaderEditor","fd","de.markusfisch.android.shadereditor"],
+# SEED ["PaulWoitaschek/Voice","fd","de.ph1b.audiobook"],
+# SEED ["Calyptra-Software/PappusTravelPlanner","fd","dev.calyptra.pappus"],
+# SEED ["KerballOne/SpamBlocker-Extended","fd","dev.kerballone.spamblocker"],
+# SEED ["Suzora/Karasu","fd","dev.kyu.karasu"],
+# SEED ["ukanth/afwall","fd","dev.ukanth.ufirewall"],
+# SEED ["d4rken-org/capod","fd","eu.darken.capod"],
+# SEED ["d4rken-org/sdmaid-se","fd","eu.darken.sdmse"],
+# SEED ["mouse233/localsend-kotlin","fd","io.github.mouse233.localsendkotlin"],
+# SEED ["montafra/beam","fd","montafra.beam"],
+# SEED ["nethical6/curbox","fd","neth.iecal.curbox"],
+# SEED ["Etar-Group/Etar-Calendar","fd","ws.xsoh.etar"],
+# SEED ["maxwhipw/marmalade-tts-android","fd","app.marmalade.tts"],
+# SEED ["vbresan/HealthyBatteryCharging","fd","biz.binarysolutions.healthybatterycharging"],
+# SEED ["cromaguy/Rhythm","fd","chromahub.rhythm.app"],
+# SEED ["bpellin/keepassdroid","fd","com.android.keepass"],
+# SEED ["Bartixxx32/Parked","fd","com.bartixxx.parked"],
+# SEED ["brandonp2412/MarketMonk","fd","com.codesail.market_monk"],
+# SEED ["Galaxy-rio/SudokuYou","fd","com.galaxyrio.sudokusolver"],
+# SEED ["amarradi/leafpad","fd","com.git.amarradi.leafpad"],
+# SEED ["premnirmal/StockTicker","fd","com.github.premnirmal.tickerwidget"],
+# SEED ["javimentallab/DeadManShot","fd","com.javimetallab.deadmanshot"],
+# SEED ["javimentallab/MorseLightCrypt","fd","com.javimetallab.morselightcrypt"],
+# SEED ["javimentallab/PaperCript","fd","com.javimetallab.papercript"],
+# SEED ["aradar46/Mooneva-Cycle-Private-Period-Tracker","fd","com.mooneva.app"],
+# SEED ["usamaiqb/noty","fd","com.noty.app"],
+# SEED ["evilbunny2008/WeeWXWeatherApp","fd","com.odiousapps.weewxweather"],
+# SEED ["potatameister/PaperKnifePlus","fd","com.paperknifeplus.app"],
+# SEED ["brandonp2412/Quitter","fd","com.quitter.app"],
+# SEED ["termux/termux-api","fd","com.termux.api"],
+# SEED ["He11PC/android-mirror","fd","fr.hellpc.mirror"],
+# SEED ["rignaneseleo/SlimSocial-for-Facebook","fd","it.rignanese.leo.slimfacebook"],
+# SEED ["rh-id/a-flash-deck","fd","m.co.rh.id.a_flash_deck"],
+# SEED ["rosuH/EasyWatermark","fd","me.rosuh.easywatermark"],
+# SEED ["siyuan-note/siyuan-android","fd","org.b3log.siyuan"],
+# SEED ["damianofalcioni/ViBRo-Navigator","fd","vibro.navigator.foss"],
+# SEED ["lz233/Tarnhelm","fd","cn.ac.lz233.tarnhelm"],
+# SEED ["Kr0oked/Compass","fd","com.bobek.compass"],
+# SEED ["kirilan/SoloForge","fd","com.kbul.spicycrab"],
+# SEED ["kylecorry31/Trail-Sense","fd","com.kylecorry.trail_sense"],
+# SEED ["alexch33/super-video-downloader","fd","com.myAllVideoBrowser"],
+# SEED ["14790897/sleep-secret","fd","com.sleepsecret.sleep_secret"],
+# SEED ["standardnotes/app","fd","com.standardnotes"],
+# SEED ["phyphox/phyphox-android","fd","de.rwth_aachen.phyphox"],
+# SEED ["deckerst/aves","fd","deckers.thibault.aves.libre"],
+# SEED ["shelf-books/android","fd","dev.tn3w.shelf"],
+# SEED ["AcideFluorhydrique/voicememos","fd","io.github.acidefluorhydrique.voicememos"],
+# SEED ["jcarolus/android-chess","fd","jwtc.android.chess"],
+# SEED ["crawl/crawl","fd","org.develz.crawl"],
+# SEED ["osociety/vernet","fd","org.fsociety.vernet"],
+# SEED ["navit-gps/navit","fd","org.navitproject.navit"],
+# SEED ["llaske/Sugarizer","fd","org.olpc_france.sugarizer"],
+# SEED ["mimi89999/Authnkey","fd","pl.lebihan.authnkey"],
+# SEED ["GnosiWorks/Kryfo","fd","app.kryfo"],
+# SEED ["kalarina-bit/Fogwave","fd","cc.skysparkle.fogwave"],
+# SEED ["GT-610/lunadial","fd","com.gt610.lunadial"],
+# SEED ["zoff99/ToxAndroidRefImpl","fd","com.zoffcc.applications.trifa"],
+# SEED ["LeeeeT/WallpaperMoe","fd","dev.leeeet.wallpapermoe"],
+# SEED ["PROTO-fish/slashfacts","fd","fish.proto.slashfacts"],
+# SEED ["H3yK0/cryo","fd","io.github.h3yk0.cryo"],
+# SEED ["bitplane/Microphone","fd","net.bitplane.android.microphone"],
+# SEED ["mumu-lhl/Ciyue","fd","org.eu.mumulhl.ciyue"],
+# SEED ["jakubvalenta/geoshare","fd","page.ooooo.geoshare"],
+# SEED ["Materialious/Materialious","fd","us.materialio.app"],
+# SEED ["ppareit/swiftp","fd","be.ppareit.swiftp_free"],
+# SEED ["BlackyHawky/Clock","fd","com.best.deskclock"],
+# SEED ["fabienli/DokuwikiAndroid","fd","com.fabienli.dokuwiki"],
+# SEED ["crackededed/Xtra","fd","com.github.andreyasadchy.xtra"],
+# SEED ["samthegliderpilot/GoDroid","fd","com.samthegliderpilot.godroid"],
+# SEED ["OlafDrechsler/SleepGuard","fd","com.sleepguard"],
+# SEED ["kaaholst/android-squeezer","fd","uk.org.ngo.squeezer"],
+# SEED ["pachli/pachli-android","fd","app.pachli"],
+# SEED ["TeamAmaze/AmazeFileManager","fd","com.amaze.filemanager"],
+# SEED ["payne1982/sshborg","fd","com.sshborg"],
+# SEED ["monsiu/Custom-RR","fd","io.github.monsiu.custom_rr"],
+# SEED ["labexp/osmtracker-android","fd","net.osmtracker"],
+# SEED ["helloworld1/FreeOTPPlus","fd","org.liberty.android.freeotpplus"],
+# SEED ["shlomif/PySolFC","fd","org.lufebe16.pysolfc"],
+# SEED ["stignarnia/shelfly","fd","xyz.stignarnia.shelfly"],
+# SEED ["barbeau/gpstest","fd","com.android.gpstest.osmdroid"],
+# SEED ["NeoApplications/Neo-Backup","fd","com.machiav3lli.backup"],
+# SEED ["iamr0s/Dhizuku","fd","com.rosan.dhizuku"],
+# SEED ["gvtulder/tessel","fd","net.vantulder.tessel"],
+# SEED ["woheller69/whisperIME","fd","org.woheller69.whisper"],
+# SEED ["Sitavi/Seenema-movie-tracker","fd","sitavi.seenema"],
+# SEED ["norsehorse-dev/CarrierPonyAndroid","fd","com.carrierpony.app"],
+# SEED ["emanuele-f/PCAPdroid","fd","com.emanuelef.remote_capture"],
+# SEED ["619dev/ppl-android","fd","com.fm619.paperphonelite"],
+# SEED ["mkulesh/onpc","fd","com.mkulesh.onpc"],
+# SEED ["prof18/feed-flow","fd","com.prof18.feedflow"],
+# SEED ["butzist/ActivityLauncher","fd","de.szalkowski.activitylauncher"],
+# SEED ["CatimaLoyalty/Android","fd","me.hackerchick.catima"],
+# SEED ["Slion/Fulguris","fd","net.slions.fulguris.full.fdroid"],
+# SEED ["kiwix/kiwix-android","fd","org.kiwix.kiwixmobile.standalone"],
+# SEED ["retransmit/DevSwitch","fd","app.devswitch"],
+# SEED ["axel10/vynody","fd","app.vynody.player"],
+# SEED ["Kr0oked/Metronome","fd","com.bobek.metronome"],
+# SEED ["Kr0oked/Tuner","fd","com.bobek.tuner"],
+# SEED ["CodeDead/DeadHash-android","fd","com.codedead.deadhash"],
+# SEED ["enteraname74/SoulSearching","fd","com.github.enteraname74.soulsearching"],
+# SEED ["tfonteyn/Sshd4a","fd","com.hardbacknutter.sshd"],
+# SEED ["evilbunny2008/Z2mDash","fd","com.odiousapps.z2mdash"],
+# SEED ["AntennaPod/AntennaPod","fd","de.danoeh.antennapod"],
+# SEED ["shlusiak/Freebloks-Android","fd","de.saschahlusiak.freebloks"],
+# SEED ["cocodedk/chess-puzzles","fd","dk.cocode.chess"],
+# SEED ["blocoio/snowflake","fd","io.bloco.snowflake"],
+# SEED ["tiefseetauchner/tiefprompt","fd","io.github.tiefseetauchner.tiefprompt"],
+# SEED ["teal77/trireme","fd","org.deluge.trireme"],
+# SEED ["FossifyOrg/File-Manager","fd","org.fossify.filemanager"],
+# SEED ["FossifyOrg/Gallery","fd","org.fossify.gallery"],
+# SEED ["FossifyOrg/Messages","fd","org.fossify.messages"],
+# SEED ["FossifyOrg/Music-Player","fd","org.fossify.musicplayer"],
+# SEED ["FossifyOrg/Voice-Recorder","fd","org.fossify.voicerecorder"],
+# SEED ["msbelaid/PlugBrain","fd","app.plugbrain.android"],
+# SEED ["10miaomiao/bilimiao2","fd","com.a10miaomiao.bilimiao"],
+# SEED ["adrcotfas/goodtime","fd","com.apps.adrcotfas.goodtime"],
+# SEED ["open-mpi/hwloc","fd","com.hwloc.lstopo"],
+# SEED ["N-Zik-Group/N-Zik","fd","com.nevar.nzik.foss"],
+# SEED ["ViscousPot/GitSync","fd","com.viscouspot.gitsync"],
+# SEED ["andreabenetton/pcontacts","fd","io.pcontacts.app"],
+# SEED ["Mercurygram/Mercurygram","fd","it.belloworld.mercurygram"],
+# SEED ["nonbili/Nori","fd","jp.nonbili.nori"],
+# SEED ["mastodon/mastodon-android","fd","org.joinmastodon.android"],
+# SEED ["playhex/playhex","fd","org.playhex.twa"],
+# SEED ["ziyuw-Plank/Wireshark-for-Android","fd","org.sharkdroid"],
+# SEED ["bernaferrari/ChangeDetection","fd","com.bernaferrari.changedetection"],
+# SEED ["brodeurlv/fastnfitness","fd","com.easyfitness"],
+# SEED ["mo271/guessaday","fd","com.goltzkiste.guessaday"],
+# SEED ["maelchiotti/LocalMaterialNotes","fd","com.maelchiotti.localmaterialnotes"],
+# SEED ["adybag14-cyber/hermes-agent","fd","com.mobilefork.hermesagent"],
+# SEED ["SkyD666/PodAura","fd","com.skyd.anivu"],
+# SEED ["theforeveriris/simple-voice-tools-for-trans","fd","com.theforeveriris.simplevoicetool"],
+# SEED ["ochadenas/cpudefense","fd","de.chadenas.cpudefense"],
+# SEED ["lneugebauer/nextcloud-cookbook","fd","de.lukasneugebauer.nextcloudcookbook"],
+# SEED ["AkariMarisa/Tumblr-Downloader","fd","io.github.akarimarisa.tumblrdownloader"],
+# SEED ["The-Brotherhood-of-SCU/Bugaoshan","fd","io.github.the_brotherhood_of_scu.bugaoshan"],
+# SEED ["takke/cpustats","fd","jp.takke.cpustats"],
+# SEED ["CodeWorksCreativeHub/mLauncher","fd","app.mlauncher"],
+# SEED ["AndorsTrailRelease/andors-trail","fd","com.gpl.rpg.AndorsTrail"],
+# SEED ["usamaiqb/network-scanner","fd","com.networkscanner.app"],
+# SEED ["drweb86/dotnet-ftps-server","fd","com.siarheikuchuk.ftpsserver"],
+# SEED ["yosefario-dev/NClientV3","fd","com.yosefario.nclientv3"],
+# SEED ["ZTFtrue/MonsterMusic","fd","com.ztftrue.music"],
+# SEED ["xLexip/Adaptive-Theme","fd","dev.lexip.hecate"],
+# SEED ["digitalvalut/logos-protocol","fd","io.github.digitalvalut.logos"],
+# SEED ["takke/DataStats","fd","jp.takke.datastats"],
+# SEED ["Julow/Unexpected-Keyboard","fd","juloo.keyboard2"],
+# SEED ["gentlecat/counter","fd","me.tsukanov.counter"],
+# SEED ["IITC-CE/ingress-intel-total-conversion","fd","org.exarhteam.iitc_mobile"],
+# SEED ["yuetyam/jyutping-android","fd","org.jyutping.jyutping"],
+# SEED ["ostrya/PresencePublisher","fd","org.ostrya.presencepublisher"],
+# SEED ["Super12138/VerveDo","fd","cn.super12138.todo"],
+# SEED ["LibChecker/LibChecker","fd","com.absinthe.libchecker"],
+# SEED ["deltachat/deltachat-android","fd","com.b44t.messenger"],
+# SEED ["flackbash/AudioAnchor","fd","com.prangesoftwaresolutions.audioanchor"],
+# SEED ["resurrectdev1/grove","fd","com.resurrect.grove"],
+# SEED ["topjohnwu/Magisk","fd","com.topjohnwu.magisk"],
+# SEED ["egdels/bluesharpbendingapp","fd","de.schliweb.bluesharpbendingapp"],
+# SEED ["zenorogue/hyperrogue","fd","com.roguetemple.hyperroid"],
+# SEED ["jrpie/Launcher","fd","de.jrpie.android.launcher"],
+# SEED ["janekbt/MeditationApp","fd","io.github.janekbt.Meditate"],
+# SEED ["mgdx/Sceau","fd","io.github.mgdx.sceau"],
+# SEED ["FossifyOrg/Calendar","fd","org.fossify.calendar"],
+# SEED ["meikpiep/gauguin","fd","org.piepmeyer.gauguin"],
+# SEED ["EtchDroid/EtchDroid","fd","eu.depau.etchdroid"],
+# SEED ["sak96/read_later","fd","io.github.sak.read.it.later"],
+# SEED ["erickok/transdroid","fd","org.transdroid.full"],
+# SEED ["norsehorse-dev/BurnPonyAndroid","fd","com.burnpony.android"],
+# SEED ["itdolan31/crystalpad","fd","com.git.itdolan31.crystalpad"],
+# SEED ["magic-cucumber/Pixiv-MultiPlatform","fd","top.kagg886.pmf"],
+# SEED ["waozixyz/inbe","fd","xyz.waozi.inbe"],
+# SEED ["bernaferrari/SDKMonitor","fd","com.bernaferrari.sdkmonitor"],
+# SEED ["jaimebg/Ambio","fd","com.jbgsoft.ambio"],
+# SEED ["osfans/trime","fd","com.osfans.trime"],
+# SEED ["Vladyslav-Soldatenko/ProcrastiLearn","fd","com.procrastilearn.app"],
+# SEED ["wger-project/flutter","fd","de.wger.flutter"],
+# SEED ["commons-app/apps-android-commons","fd","fr.free.nrw.commons"],
+# SEED ["martinmarinov/rtl_tcp_andro-","fd","marto.rtl_tcp_andro"],
+# SEED ["TrackerControl/tracker-control-android","fd","net.kollnig.missioncontrol.fdroid"],
+# SEED ["nhirokinet/bluelineconsole","fd","net.nhiroki.bluelineconsole"],
+# SEED ["tanujnotes/Olauncher","fd","app.olauncher"],
+# SEED ["mendhak/gpslogger","fd","com.mendhak.gpslogger"],
+# SEED ["ncosgray/cuppa_mobile","fd","com.nathanatos.Cuppa"],
+# SEED ["ZorinOS/zorin-connect-android","fd","com.zorinos.zorin_connect"],
+# SEED ["zulip/zulip-flutter","fd","com.zulipmobile"],
+# SEED ["digital-grease/signet","fd","dev.digitalgrease.signet"],
+# SEED ["ssttkkl/mahjong-utils-app","fd","io.ssttkkl.mahjongutils.app"],
+# SEED ["WingSword/YiGameCopilotX","fd","org.walks.gamecopilot"],
+# SEED ["mjaakko/NeoStumbler","fd","xyz.malkki.neostumbler.fdroid"],
+# SEED ["dreautall/waterfly-iii","fd","com.dreautall.waterflyiii"],
+# SEED ["forrestguice/SuntimesWidget","fd","com.forrestguice.suntimeswidget"],
+# SEED ["Nongfsq/usb-debug-guard","fd","io.github.nongfsq.usbdebugguard"],
+# SEED ["olvid-io/olvid-android","fd","io.olvid.messenger.nogoogle"],
+# SEED ["Darkrock-Studios/FastTrack","fd","com.darkrockstudios.apps.fasttrack"],
+# SEED ["dozingcat/VectorCamera","fd","com.dozingcatsoftware.vectorcamera"],
+# SEED ["cvzi/darkmodewallpaper","fd","com.github.cvzi.darkmodewallpaper"],
+# SEED ["rdoeffinger/Dictionary","fd","de.reimardoeffinger.quickdic"],
+# SEED ["johnjohndoe/CampFahrplan","fd","info.metadude.android.fiffkon.schedule"],
+# SEED ["blastrock/kakugo","fd","org.kaqui"],
+# SEED ["darshan-/Battery-Indicator-Pro","fd","com.darshancomputing.BatteryIndicatorPro"],
+# SEED ["meshtastic/Meshtastic-Android","fd","com.geeksville.mesh"],
+# SEED ["0xZhangKe/Fread","fd","com.zhangke.fread"],
+# SEED ["HeliBorg/HeliBoard","fd","helium314.keyboard"],
+# SEED ["HQAnime/AnimeOne","fd","org.github.henryquan.animeone"],
+# SEED ["mremiyum/ridm-app","fd","com.mremiyum.ridmapp"],
+# SEED ["celestiamobile/AndroidCelestia","fd","space.celestia.mobilecelestia"],
+# SEED ["zamojski/TowerCollector","fd","info.zamojski.soft.towercollector"],
+# SEED ["Wilm0r/giggity","fd","net.gaast.giggity"],
+# SEED ["caarmen/poet-assistant","fd","ca.rmen.android.poetassistant"],
+# SEED ["mkx173/Featherline","fd","com.mkx.hrttracker"],
+# SEED ["j4velin/WiFi-Automatic","fd","de.j4velin.wifiAutoOff"],
+# SEED ["btimofeev/UniPatcher","fd","org.emunix.unipatcher"],
+# SEED ["derdilla/blood-pressure-monitor-fl","fd","com.derdilla.bloodPressureApp"],
+# SEED ["spacecowboy/NotePad","fd","com.nononsenseapps.notepad"],
+# SEED ["StellarSand/Password-Monitor","fd","com.password.monitor"],
+# SEED ["SamAmco/track-and-graph","fd","com.samco.trackandgraph"],
+# SEED ["zfdang/Android-Touch-Helper","fd","com.zfdang.touchhelper"],
+# SEED ["zfdang/zSMTH-Android","fd","com.zfdang.zsmth_android"],
+# SEED ["plateaukao/einkbro","fd","info.plateaukao.einkbro"],
+# SEED ["20240816/TrovePass","fd","io.github.u_20240816.trovepass"],
+# SEED ["Crazy-Marvin/Flashy","fd","rocks.poopjournal.flashy"],
+# SEED ["Battor/freshmate","fd","com.battor.freshmate"],
+# SEED ["SecureCamera/SecureCameraAndroid","fd","com.darkrockstudios.app.securecamera"],
+# SEED ["QuantumBadger/RedReader","fd","org.quantumbadger.redreader"],
+# SEED ["ahmet-cetinkaya/whph","fd","me.ahmetcetinkaya.whph"],
+# SEED ["SchildiChat/SchildiChat-android","fd","de.spiritcroc.riotx"],
+# SEED ["riko2chen/WakeUpScreen","fd","com.symeonchen.wakeupscreen"],
+# SEED ["nico-alvz/kasette","fd","com.kasette.app"],
+# SEED ["qdsfdhvh/KeyStoreViewer","fd","com.seiko.keystoreviewer"],
+# SEED ["c-base/c-beam-droid","fd","org.c_base.c_beam"],
+# SEED ["yellowbluesky/PixivforMuzei3","fd","com.antony.muzei.pixiv"],
+# SEED ["kamgurgul/cpu-info","fd","com.kgurgul.cpuinfo"],
+# SEED ["ArtifexSoftware/mupdf-android-viewer-mini","fd","com.artifex.mupdf.mini.app"],
+# SEED ["ArtifexSoftware/mupdf-android-viewer","fd","com.artifex.mupdf.viewer.app"],
+# SEED ["iakdis/librecamera","fd","com.iakmds.librecamera"],
+# SEED ["cvzi/ScreenshotTile","fd","com.github.cvzi.screenshottile"],
+# SEED ["ElDavoo/ylih","fd","it.eldavo.ylih"],
+# SEED ["nsh07/Tomato","fd","org.nsh07.pomodoro"],
+# SEED ["yztz/MsgGo","fd","top.yztz.msggo"],
+# SEED ["AEFeinstein/mtg-familiar","fd","com.gelakinetic.mtgfam"],
+# SEED ["Ryosuke839/UnicodePad","fd","jp.ddo.hotmist.unicodepad"],
+# SEED ["abumalick/QRieux","fd","net.hilson.qrieux"],
+# SEED ["ghostbyte-dev/pixelix","fd","com.daniebeler.pfpixelix"],
+# SEED ["zhanghai/MaterialFiles","fd","me.zhanghai.android.files"],
+# SEED ["vide/matedroid","fd","com.matedroid"],
+# SEED ["mohamedaminelouati/Feedora","fd","com.mohamedaminelouati.feedora"],
+# SEED ["helio-fm/helio-sequencer","fd","fm.helio"],
+# SEED ["pretix/pretixprint-android","fd","eu.pretix.pretixprint"],
+# SEED ["flauschtrud/broccoli","fd","com.flauschcode.broccoli"],
+# SEED ["hegocre/NextcloudPasswords","fd","com.hegocre.nextcloudpasswords"],
+# SEED ["stastnypremysl/Mines3D","fd","cos.premy.mines"],
+# SEED ["godotengine/godot","fd","org.godotengine.editor.v3"],
+# SEED ["moneytoo/Player","fd","com.brouken.player"],
+# SEED ["howeyc/crocgui","fd","com.github.howeyc.crocgui"],
+# SEED ["ndleyton/OneTwo","fd","com.nicue.onetwo"],
+# SEED ["d4rken-org/permission-pilot","fd","eu.darken.myperm"],
+# SEED ["frankmorgner/vsmartcard","fd","com.vsmartcard.acardemulator"],
+# SEED ["DanXi-Dev/DanXi","fd","io.github.danxi_dev.dan_xi"],
+# SEED ["wseemann/RoMote","fd","wseemann.media.romote"],
+# SEED ["XiaochangXu/HeartRateMonitor-composeui","fd","com.github.heartratemonitor_compose"],
+# SEED ["xiaoshihou514/jiyi","fd","com.github.xiaoshihou.jiyi"],
+# SEED ["romannurik/muzei","fd","net.nurik.roman.muzei"],
+# SEED ["MateusRodCosta/Share2Storage","fd","com.mateusrodcosta.apps.share2storage"],
+# SEED ["nextgis/android_gisapp","fd","com.nextgis.mobile"],
+# SEED ["Justwen/NGA-CLIENT-VER-OPEN-SOURCE","fd","gov.anzong.androidnga"],
+# SEED ["toolicious/labler","fd","io.github.toolicious.labler"],
+# SEED ["CDrummond/lms-material-app","fd","com.craigd.lmsmaterial.app"],
+# SEED ["JeziL/carvita","fd","com.wangjinli.carvita"],
+# SEED ["abertschi/ad-free","fd","ch.abertschi.adfree"],
+# SEED ["qux-bbb/random-name-android","fd","com.hello.randomname"],
+# SEED ["zengtao227/Fortune-telling","fd","com.zengtao.fortunetelling"],
+# SEED ["Abdallah-Abdelazim/mynotes","fd","com.aa.mynotes"],
+# SEED ["chaldea-center/chaldea","fd","cc.narumi.chaldea.fdroid"],
+# SEED ["wiglenet/wigle-wifi-wardriving","fd","net.wigle.wigleandroid"],
+# SEED ["FoedusProgramme/Gramophone","fd","org.akanework.gramophone"],
+# SEED ["davidhealey/waistline","fd","com.waist.line"],
+# SEED ["yanus171/Handy-News-Reader","fd","ru.yanus171.feedexfork"],
+# SEED ["Governikus/AusweisApp2","fd","com.governikus.ausweisapp2"],
+# SEED ["vcmi/vcmi","fd","is.xyz.vcmi"],
+# SEED ["plateaukao/sweetlime","fd","net.toload.main.hd"],
+# SEED ["mannd/epmobile","fd","org.epstudios.epmobile"],
+# SEED ["nutritionfactsorg/daily-dozen-android","fd","org.nutritionfacts.dailydozen"],
+# SEED ["mannd/morbidmeter-android","fd","org.epstudios.morbidmeter"],
+# SEED ["nilsbraden/ttrss-reader-fork","fd","org.ttrssreader"],
+# SEED ["mueller-ma/Coffee","fd","com.github.muellerma.coffee"],
+# SEED ["mueller-ma/Stopwatch","fd","com.github.muellerma.stopwatch"],
+# SEED ["TobiasBielefeld/Simple-Search","fd","de.tobiasbielefeld.searchbar"],
+# SEED ["gujjwal00/avnc","fd","com.gaurav.avnc"],
+# SEED ["mofosyne/tagdrop","fd","com.github.mofosyne.tagdrop"],
+# SEED ["Itsfrz/TicTacToe","fd","com.itsfrz.tictactoe"],
+# SEED ["Helium314/SCEE","fd","de.westnordost.streetcomplete.expert"],
+# SEED ["SubhamTyagi/android-ocr","fd","io.github.subhamtyagi.ocr"],
+# SEED ["rust-keylock/rust-keylock-android","fd","org.astonbitecode.rustkeylock"],
+# SEED ["OxygenCobalt/Auxio","fd","org.oxycblt.auxio"],
+# SEED ["linuxtage/EventFahrplan","fd","at.linuxtage.Eventfahrplan"],
+# SEED ["Catrobat/Paintroid","fd","org.catrobat.paintroid"],
+# SEED ["fcitx5-android/fcitx5-android","fd","org.fcitx.fcitx5.android.plugin.rime"],
+# SEED ["LuK1337/SauceNAO","fd","com.luk.saucenao"],
+# SEED ["mmazzarolo/breathly-app","fd","com.mmazzarolo.breathly"],
+# SEED ["xtclovver/RKNHardering","fd","com.notcvnt.rknhardering"],
+# SEED ["abakum/crocson","fd","com.github.abakum.crocson"],
+# SEED ["binwiederhier/ntfy-android","fd","io.heckel.ntfy"],
+# SEED ["gsurrel/FacebookNotifications","fd","org.surrel.facebooknotifications"],
+# SEED ["justdave/nwsweatheralertswidget","fd","net.justdave.nwsweatheralertswidget"],
+# SEED ["VREMSoftwareDevelopment/WifiAnalyzer","fd","com.vrem.wifianalyzer"],
+# SEED ["tananaev/passport-reader","fd","com.tananaev.passportreader"],
+# SEED ["HappyPeng2x/SumatoraDictionary","fd","org.happypeng.sumatora.android.sumatoradictionary"],
+# SEED ["dozingcat/Vector-Pinball","fd","com.dozingcatsoftware.bouncy"],
+# SEED ["keepalivedev/KeepAlive","fd","io.keepalive.android"],
+# SEED ["maksimowiczm/FoodYou","fd","com.maksimowiczm.foodyou"],
+# SEED ["mrksbrg/RacketGhost","fd","com.markusborg.test"],
+# SEED ["VentralDigital/InterProfileSharing","fd","digital.ventral.ips"],
+# SEED ["calcitem/Sanmill","fd","com.calcitem.sanmill"],
+# SEED ["newerZGQ/day_exam","fd","com.gorden.dayexam"],
+# SEED ["impalex/knockonports","fd","me.impa.knockonports"],
+# SEED ["shezik/DrawAnywhere","fd","com.shezik.drawanywhere"],
+# SEED ["stevezmtstudios/calsync","fd","top.stevezmt.calsync"],
+# SEED ["Scriptbash/Wispar","fd","app.wispar.wispar"],
+# SEED ["Ashinch/ReadYou","fd","me.ash.reader"],
+# SEED ["wallabag/android-app","fd","fr.gaulupeau.apps.InThePoche"],
+# SEED ["jefftharris/passwdsafe","fd","com.jefftharris.passwdsafe"],
+# SEED ["Tortel/SysLog","fd","com.tortel.syslog"],
+# SEED ["helloworld1/AnyMemo","fd","org.liberty.android.fantastischmemo"],
+# SEED ["flareteam/flare-engine","fd","org.flare.app"],
+# SEED ["donmor/Tiddloid","fd","top.donmor.tiddloid"],
+# SEED ["Kin69/EasyNotes","fd","com.kin.easynotes"],
+# SEED ["digiexchris/RoadTripRadar","fd","ca.voiditswarranty.roadtripradar"],
+# SEED ["sophiel-meow/TaffyQSL","fd","moe.zzy040330.taffyqsl"],
+# SEED ["mcastillof/FakeTraveler","fd","cl.coders.faketraveler"],
+# SEED ["dh4/WeatherRadar","fd","com.danhasting.radar"],
+# SEED ["MBach/LeMondeRssReader","fd","org.mbach.lemonde"],
+# SEED ["demokratie-live/democracy-client","fd","de.democracydeutschland.app"],
+# SEED ["leinelissen/jellyfin-audio-player","fd","nl.moeilijkedingen.jellyfinaudioplayer"],
+# SEED ["LeetaoGoooo/RSSAid","fd","com.gmail.cn.leetao94.rssaid"],
+# SEED ["nicolasbrailo/PianOli","fd","com.nicobrailo.pianoli"],
+# SEED ["k3b/intent-intercept","fd","de.k3b.android.intentintercept"],
+# SEED ["caarmen/nounours-android","fd","ca.rmen.nounours"],
+# SEED ["guardianproject/ripple","fd","info.guardianproject.ripple"],
+# SEED ["janoliver/pOT-Droid","fd","com.mde.potdroid"],
+# SEED ["BombusMod/BombusMod","fd","org.bombusmod"],
+# SEED ["darshanparajuli/LogcatReader","fd","com.dp.logcatapp"],
+# SEED ["NielsLee/FoodRecords","fd","lying.fengfeng.foodrecords"],
+# SEED ["TrianguloY/UrlChecker","fd","com.trianguloy.urlchecker"],
+# SEED ["Crazy-Marvin/FucksGiven","fd","rocks.poopjournal.fucksgiven"],
+# SEED ["dmzz-yyhyy/LightNovelReader","fd","indi.dmzz_yyhyy.lightnovelreader"],
+# SEED ["itprojects/InboxPager","fd","net.inbox.pager"],
+# SEED ["chrismiceli/motp","fd","org.cry.otp"],
+# SEED ["jonasoreland/runnerup","fd","org.runnerup.free"],
+# SEED ["powerje/NyanDroid","fd","com.powerje.nyan"],
+# SEED ["billthefarmer/sig-gen","fd","org.billthefarmer.siggen"],
+# SEED ["chr56/Phonograph_Plus","fd","player.phonograph.plus"],
+# SEED ["raatmarien/chibe","fd","com.jmstudios.chibe"],
+# SEED ["BOINC/boinc","fd","edu.berkeley.boinc"],
+# SEED ["dolphin-emu/dolphin","fd","org.dolphinemu.dolphinemu"],
+# SEED ["glKarin/com.n0n3m4.diii4a","fd","com.karin.idTech4Amm"],
+# SEED ["woheller69/audio-analyzer-for-android","fd","org.woheller69.audio_analyzer_for_android"],
+# SEED ["aidin36/simpletextcrypt","fd","com.aidinhut.simpletextcrypt"],
+# SEED ["Anxcye/anx-reader","fd","com.anxcye.anx_reader"],
+# SEED ["zimbelstern/Tournant","fd","eu.zimbelstern.tournant"],
+# SEED ["bk138/multivnc","fd","com.coboltforge.dontmind.multivnc"],
+# SEED ["jevonlongdell/nztides","fd","com.palliser.nztides"],
+# SEED ["francoisfds/BikeSharingHub","fd","fr.fdesousa.bikesharinghub"],
+# SEED ["F0x1d/LogFox","fd","com.f0x1d.logfox"],
+# SEED ["mkulesh/microMathematics","fd","com.mkulesh.micromath.plus"],
+# SEED ["ghisguth/sunlight","fd","cxa.gridwallpaper"],
+# SEED ["siper/YouAMP","fd","ru.stersh.youamp"],
+# SEED ["freeotp/freeotp-android","fd","org.fedorahosted.freeotp"],
+# SEED ["realth000/tsdm_client","fd","kzs.th000.tsdm_client"],
+# SEED ["FossifyOrg/Launcher","fd","org.fossify.home"],
+# SEED ["markusfisch/WaveLinesWallpaper","fd","de.markusfisch.android.wavelines"],
+# SEED ["Sanmeet007/logger","fd","com.logger.app"],
+# SEED ["mwarning/trigger","fd","com.example.trigger"],
+# SEED ["namlit/siteswap_generator","fd","namlit.siteswapgenerator"],
+# SEED ["FossifyOrg/Phone","fd","org.fossify.phone"],
+# SEED ["FossifyOrg/Keyboard","fd","org.fossify.keyboard"],
+# SEED ["FossifyOrg/Notes","fd","org.fossify.notes"],
+# SEED ["FossifyOrg/Calculator","fd","org.fossify.math"],
+# SEED ["FossifyOrg/Camera","fd","org.fossify.camera"],
+# SEED ["FossifyOrg/Clock","fd","org.fossify.clock"],
+# SEED ["FossifyOrg/Paint","fd","org.fossify.paint"],
+# SEED ["FossifyOrg/Contacts","fd","org.fossify.contacts"],
+# SEED ["equeim/tremotesf-android","fd","org.equeim.tremotesf"],
+# SEED ["ge0rg/gamemasterdice","fd","de.duenndns.gmdice"],
+# SEED ["ktt-ol/hacs","fd","io.mainframe.hacs"],
+# SEED ["openfoodfacts/smooth-app","fd","openfoodfacts.github.scrachx.openfood"],
+# SEED ["Crazy-Marvin/ToDont","fd","rocks.poopjournal.todont"],
+# SEED ["JunkFood02/Seal","fd","com.junkfood.seal"],
+# SEED ["jeremymarch/HoplitePolytonicKeyboardAndroid","fd","com.philolog.hoplitekeyboard"],
+# SEED ["marcosdiez/shareviahttp","fd","com.MarcosDiez.shareviahttp"],
+# SEED ["devmil/PaperLaunch","fd","de.devmil.paperlaunch"],
+# SEED ["c3nav/c3nav-android","fd","de.c3nav.droid"],
+# SEED ["lovegaoshi/azusa-player-mobile","fd","com.noxplay.noxplayer"],
+# SEED ["NielsLee/SnapSaver","fd","lying.fengfeng.snapsaver"],
+# SEED ["agateau/pixelwheels","fd","com.agateau.tinywheels.android"],
+# SEED ["onionshare/onionshare-android","fd","org.onionshare.android.fdroid"],
+# SEED ["abdalmoniem/Caffeinate","fd","com.hifnawy.caffeinate"],
+# SEED ["JStone2934/LiveGalGame","fd","com.jstone.livegalgame"],
+# SEED ["92lleo/WhatsappWebToGo","fd","io.kuenzler.whatsappwebtogo"],
+# SEED ["xavierfreyburger/tempus-romanum","fd","com.dev.xavier.tempusromanum"],
+# SEED ["status-im/status-mobile","fd","im.status.ethereum"],
+# SEED ["fan123199/v2ex-simple","fd","im.fdx.v2ex"],
+# SEED ["jurihock/voicesmith","fd","de.jurihock.voicesmith"],
+# SEED ["mlm-games/asteroids-revenge","fd","com.game.asteroids_revenge"],
+# SEED ["nsh07/WikiReader","fd","org.nsh07.wikireader"],
+# SEED ["SecUSo/privacy-friendly-dicer","fd","org.secuso.privacyfriendlydicer"],
+# SEED ["chrisboyle/sgtpuzzles","fd","name.boyle.chris.sgtpuzzles"],
+# SEED ["UlyssesZh/DisplayToggle","fd","io.github.ulysseszh.displaytoggle"],
+# SEED ["pretix/pretixscan-android","fd","eu.pretix.pretixscan.droid"],
+# SEED ["AdguardTeam/ContentBlocker","fd","com.adguard.android.contentblocker"],
+# SEED ["fossasia/pslab-app","fd","io.pslab"],
+# SEED ["termux/termux-float","fd","com.termux.window"],
+# SEED ["termux/termux-widget","fd","com.termux.widget"],
+# SEED ["termux/termux-tasker","fd","com.termux.tasker"],
+# SEED ["fossasia/badgemagic-app","fd","org.fossasia.badgemagic"],
+# SEED ["chrismiceli/daap-client","fd","org.mult.daap"],
+# SEED ["fm-elpac/azi","fd","io.github.fm_elpac.azi_demo"],
+# SEED ["vi/redscreen.apk","fd","org.vi_server.red_screen"],
+# SEED ["meshenger-app/meshenger-android","fd","d.d.meshenger"],
+# SEED ["pmarks-net/chromadoze","fd","net.pmarks.chromadoze"],
+# SEED ["kmod-midori/CatShare","fd","moe.reimu.catshare"],
+# SEED ["SecUSo/privacy-friendly-2048","fd","org.secuso.privacyfriendly2048"],
+# SEED ["sal0max/currencies","fd","de.salomax.currencies"],
+# SEED ["mueller-ma/MuteReminder","fd","com.github.muellerma.mute_reminder"],
+# SEED ["devgianlu/Aria2App","fd","com.gianlu.aria2app"],
+# SEED ["devgianlu/Aria2Android","fd","com.gianlu.aria2android"],
+# SEED ["SecUSo/privacy-friendly-food-tracker","fd","org.secuso.privacyfriendlyfoodtracker"],
+# SEED ["provokateurin/muzei-apod","fd","com.example.muzei.muzeiapod"],
+# SEED ["pnemonic78/HalachicTimes","fd","net.sf.times"],
+# SEED ["raydac/AndroidPirateDice","fd","com.igormaznitsa.piratedice"],
+# SEED ["AnySoftKeyboard/AnySoftKeyboard","fd","com.anysoftkeyboard.languagepack.ukrainian"],
+# SEED ["SecUSo/privacy-friendly-pin-mnemonic","fd","org.secuso.privacyfriendlypin"],
+# SEED ["zhanghai/Untracker","fd","me.zhanghai.android.untracker"],
+# SEED ["daverix/urlforwarder","fd","net.daverix.urlforward"],
+# SEED ["zhanghai/TextSelectionWebSearch","fd","me.zhanghai.android.textselectionwebsearch"],
+# SEED ["kraigs-android/kraigsandroid","fd","com.angrydoughnuts.android.alarmclock"],
+# SEED ["LucasGGamerM/moshidon","fd","org.joinmastodon.android.moshinda"],
+# SEED ["Tobi823/ffupdater","fd","de.marmaro.krt.ffupdater"],
+# SEED ["nix-community/nix-on-droid","fd","com.termux.nix"],
+# SEED ["babydots/babydots","fd","com.serwylo.babydots"],
+# SEED ["crazydan-studio/kuaizi-ime-android","fd","org.crazydan.studio.app.ime.kuaizi"],
+# SEED ["jfedor2/nxt-remote-control","fd","org.jfedor.nxtremotecontrol"],
+# SEED ["termux/termux-app","fd","com.termux"],
+# SEED ["nova-video-player/aos-AVP","fd","org.courville.nova"],
+# SEED ["cetoolbox/cetoolbox","fd","com.github.cetoolbox"],
+# SEED ["tenzap/exif-thumbnail-adder","fd","com.exifthumbnailadder.app"],
+# SEED ["massivemadness/Squircle-CE","fd","com.blacksquircle.ui"],
+# SEED ["tipone/seqular-android","fd","net.seqular.network"],
+# SEED ["hgdev-ch/toposuite-android","fd","ch.hgdev.toposuite"],
+# SEED ["Crazy-Marvin/Halma","fd","app.halma"],
+# SEED ["ThePBone/RootlessJamesDSP","fd","me.timschneeberger.rootlessjamesdsp"],
+# SEED ["bpeel/prevo","fd","uk.co.busydoingnothing.prevo"],
+# SEED ["bitcraze/crazyflie-android-client","fd","se.bitcraze.crazyfliecontrol2"],
+# SEED ["eiyooooo/Fold_Switcher","fd","com.eiyooooo.foldswitcher"],
+# SEED ["alt236/USB-Device-Info---Android","fd","aws.apps.usbDeviceEnumerator"],
+# SEED ["OCSInventory-NG/AndroidAgent","fd","org.ocsinventoryng.android.agent"],
+# SEED ["lesspass/lesspass","fd","com.lesspass.android"],
+# SEED ["pilot51/voicenotify","fd","com.pilot51.voicenotify"],
+# SEED ["ligi/SurvivalManual","fd","org.ligi.survivalmanual"],
+# SEED ["dynamitetuning/com.dynamite.heaterrc","fd","com.dynamite.heaterrc"],
+# SEED ["js-labs/WalkieTalkie","fd","org.jsl.wfwt"],
+# SEED ["fei0316/OpenCC-android-app","fd","com.iatfei.tsconverter"],
+# SEED ["AlienKevin/wordshk_app","fd","hk.words.wordshk"],
+# SEED ["Zygo/xscreensaver","fd","org.jwz.xscreensaver"],
+# SEED ["mueller-ma/PrepaidBalance","fd","com.github.muellerma.prepaidbalance"],
+# SEED ["mofosyne/NFCMessageBoard","fd","com.briankhuu.nfcmessageboard"],
+# SEED ["fm-sys/snapdrop-android","fd","com.fmsys.snapdrop"],
+# SEED ["ShacharHarshuv/open-ear","fd","com.openear.www"],
+# SEED ["KNKPA/KNKPAnime","fd","com.example.knkpanime"],
+# SEED ["MusicPlayerDaemon/MPD","fd","org.musicpd"],
+# SEED ["deltazefiro/Amarok-Hider","fd","deltazero.amarok.foss"],
+# SEED ["forzzzzz/Calculator-You","fd","com.marktka.calculatorYou"],
+# SEED ["lordi/tickmate","fd","de.smasi.tickmate"],
+# SEED ["mlzzen/open-nga","fd","dev.mlzzen.androidnga"],
+# SEED ["vicolo-dev/chrono","fd","com.vicolo.chrono"],
+# SEED ["the3deers/android-3D-model-viewer","fd","org.andresoviedo.dddmodel2"],
+# SEED ["pejic/EasyDice","fd","net.pejici.easydice"],
+# SEED ["cabbagelol/bfban-app-mobile","fd","com.cabbagelol.bfban"],
+# SEED ["andstatus/andstatus","fd","org.andstatus.app"],
+# SEED ["guozhigq/pilipala","fd","com.guozhigq.pilipala"],
+# SEED ["2754LM/oj_helper","fd","com.example.oj_helper"],
+# SEED ["google/talkback","fd","com.android.talkback"],
+# SEED ["farmerbb/Taskbar","fd","com.farmerbb.taskbar"],
+# SEED ["fvasco/pinpoi","fd","io.github.fvasco.pinpoi"],
+# SEED ["Ammar64/Sharing","fd","com.ammar.sharing"],
+# SEED ["ltGuillaume/DroidShows","fd","nl.asymmetrics.droidshows"],
+# SEED ["10miaomiao/bili-down-out","fd","cn.a10miaomiao.bilidown"],
+# SEED ["scoutant/blokish","fd","org.scoutant.blokish"],
+# SEED ["niqdev/ipcam-view","fd","com.github.niqdev.ipcam"],
+# SEED ["theblackwidower/KanaQuiz","fd","com.noprestige.kanaquiz"],
+# SEED ["quicksc0p3r/simplecounter","fd","org.quicksc0p3r.simplecounter"],
+# SEED ["EventInfra/wifisetup","fd","nl.eventinfra.wifisetup"],
+# SEED ["OGRECave/ogre","fd","org.ogre.browser"],
+# SEED ["dzmanto/foehnix","fd","foehnix.widget"],
+# SEED ["xperia64/timidity-ae","fd","com.xperia64.timidityae"],
+# SEED ["xenris/liquid-wars-android","fd","com.xenris.liquidwarsos"],
+# SEED ["johnnylambada/WorldMap","fd","com.sigseg.android.worldmap"],
+# SEED ["mjaun/android-anuto","fd","ch.logixisland.anuto"],
+# SEED ["ruslin-note/ruslin-android","fd","org.dianqk.ruslin"],
+# SEED ["farmerbb/Notepad","fd","com.farmerbb.notepad"],
+# SEED ["SufficientlySecure/calendar-import-export","fd","org.sufficientlysecure.ical"],
+# SEED ["Smooth-E/wireless-adb-switch","fd","com.smoothie.wirelessDebuggingSwitch"],
+# SEED ["farmerbb/SecondScreen","fd","com.farmerbb.secondscreen.free"],
+# SEED ["devhyper/open-video-editor","fd","io.github.devhyper.openvideoeditor"],
+# SEED ["z-huang/InnerTune","fd","com.zionhuang.music"],
+# SEED ["bobthekingofegypt/BobBall","fd","org.bobstuff.bobball"],
+# SEED ["osmdroid/osmdroid","fd","org.osmdroid"],
+# SEED ["retrowars/retrowars","fd","com.serwylo.retrowars"],
+# SEED ["VinylMusicPlayer/VinylMusicPlayer","fd","com.poupa.vinylmusicplayer"],
+# SEED ["pascalfree/calendar-color","fd","ch.ihdg.calendarcolor"],
+# SEED ["JamesOsborn-SE/eat-poop-you-cat-android","fd","dev.develsinthedetails.eatpoopyoucat"],
+# SEED ["lexica/lexica","fd","com.serwylo.lexica"],
+# SEED ["beat-game/beat-game","fd","com.serwylo.beatgame"],
+# SEED ["babydots/babyphone","fd","com.serwylo.babyphone"],
+# SEED ["jakobwenzel/MensaGuthaben","fd","de.yazo_games.mensaguthaben"],
+# SEED ["subhamtyagi/openinwa","fd","io.github.subhamtyagi.openinwhatsapp"],
+# SEED ["mobeil1/GuessIron","fd","de.indie42.guessiron"],
+# SEED ["i-p-tel/sipdroid","fd","org.sipdroid.sipua"],
+# SEED ["termux/termux-styling","fd","com.termux.styling"],
+# SEED ["termux/termux-boot","fd","com.termux.boot"],
+# SEED ["Crequency/KitX-Mobile","fd","com.crequency.kitx.mobile"],
+# SEED ["cyclestreets/android","fd","net.cyclestreets"],
+# SEED ["Crissium/SilverDict-mobile","fd","com.gmail.blandilyte.silverdict"],
+# SEED ["6eero/NewPass","fd","com.gero.newpass"],
+# SEED ["lpar/RPN","fd","com.ath0.rpn"],
+# SEED ["trynoice/android-app","fd","com.github.ashutoshgngwr.noice"],
+# SEED ["TheAkki/Synctool","fd","theakki.synctool"],
+# SEED ["rnauber/pipepanic-android","fd","org.olgsoft.apipepanic"],
+# SEED ["TheLastProject/RaiseToAnswer","fd","me.hackerchick.raisetoanswer"],
+# SEED ["emileb/Freedoom-for-Android","fd","net.nullsum.freedoom"],
+# SEED ["Crazy-Marvin/MetadataRemover","fd","rocks.poopjournal.metadataremover"],
+# SEED ["linesoft2/open2share","fd","top.linesoft.open2share"],
+# SEED ["slartus/4pdaClient-plus","fd","org.softeg.slartus.forpdaplus"],
+# SEED ["enguerrand/child-monitor","fd","de.rochefort.childmonitor"],
+# SEED ["ichenhe/QQ-Notify-Evolution","fd","cc.chenhe.qqnotifyevo"],
+# SEED ["franciscofranco/Simple-Reboot-app","fd","simple.reboot.com"],
+# SEED ["Kaljurand/K6nele","fd","ee.ioc.phon.android.speak"],
+# SEED ["cubei/flashcards","fd","com.quchen.flashcard"],
+# SEED ["mueller-ma/TabletopTools","fd","com.github.muellerma.tabletoptools"],
+# SEED ["open-keychain/open-keychain","fd","org.sufficientlysecure.keychain"],
+# SEED ["peterosterlund2/droidfish","fd","org.petero.droidfish"],
+# SEED ["zikalify/StoicReading","fd","app.reading.stoic.stoicreading2"],
+# SEED ["abhijitvalluri/fitnotifications","fd","com.abhijitvalluri.android.fitnotifications"],
+# SEED ["ekibun/Stitch","fd","soko.ekibun.stitch"],
+# SEED ["authpass/authpass","fd","design.codeux.authpass.fdroid"],
+# SEED ["miru-project/miru-app","fd","miru.miaomint"],
+# SEED ["vanilla-music/vanilla","fd","ch.blinkenlights.android.vanilla"],
+# SEED ["zeldin/Gerberoid","fd","se.pp.mc.android.Gerberoid"]
+# SEED ]
