@@ -1,0 +1,43 @@
+{
+  "at": "2026-12-28T15:46:40Z",
+  "imports": {
+    "fd": 2922,
+    "flat": 1552,
+    "getfoss": 269,
+    "ios": 286,
+    "scoop": 1036,
+    "brew": 1011
+  },
+  "hints": {
+    "trending": 18,
+    "windows": 7,
+    "mac": 1984,
+    "android": 671,
+    "github": 272
+  },
+  "fail": [],
+  "winMatches": 183,
+  "meta": 7164,
+  "discoveries": 202,
+  "remaining": 4767,
+  "total": 6936,
+  "added": 6936,
+  "tiers": {
+    "catalog": 5449,
+    "explore": 958,
+    "dev": 529
+  },
+  "sources": {
+    "fd": 2922,
+    "flat": 1585,
+    "ios": 296,
+    "brew": 917,
+    "scoop": 1203,
+    "gh": 783,
+    "winget": 162
+  },
+  "retained": 0,
+  "translated": 6731,
+  "translationJob": "success",
+  "collectionJob": "success"
+}
