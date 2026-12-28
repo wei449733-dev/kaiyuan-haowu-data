@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "at": "2026-12-28T15:11:00.213Z",
+  "report": {
+    "fd": {
+      "ok": 726,
+      "total": 726
+    },
+    "ios": {
+      "ok": 49,
+      "total": 49
+    },
+    "flat": {
+      "ok": 74,
+      "total": 75
+    },
+    "github": {
+      "total": 1031,
+      "ok": 1030
+    },
+    "release": {
+      "total": 181,
+      "ok": 181
+    },
+    "history": {
+      "total": 1031,
+      "ok": 325
+    }
+  },
+  "last": {
+    "fd": "2026-12-28T15:11:00.213Z",
+    "ios": "2026-12-28T15:11:00.213Z",
+    "flat": "2026-12-28T15:11:00.213Z",
+    "discovery": "2026-12-28T15:11:00.213Z"
+  },
+  "stores": 849,
+  "storeTotal": 850,
+  "recent": 325,
+  "newCount": 12,
+  "badLinks": 0,
+  "issues": [
+    [
+      "flat",
+      "flattool/warehouse",
+      404
+    ],
+    [
+      "repo",
+      "sponsors/g-fb",
+      "no-data"
+    ],
+    [
+      "repo",
+      "sponsors/g-fb",
+      404
+    ],
+    [
+      "history",
+      "sponsors/g-fb",
+      404
+    ],
+    [
+      "link",
+      "files-community/Files",
+      403
+    ],
+    [
+      "link",
+      "blender/blender",
+      403
+    ],
+    [
+      "link",
+      "ImranR98/Obtainium",
+      403
+    ],
+    [
+      "link",
+      "Heroic-Games-Launcher/HeroicGamesLauncher",
+      403
+    ]
+  ],
+  "restCalls": 812
+}
