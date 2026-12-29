@@ -1,57 +1,46 @@
 {
-  "at": "2026-12-29T08:36:18Z",
-  "imports": {
-    "fd": 2954,
-    "flat": 1551,
-    "getfoss": 269,
-    "ios": 287,
-    "scoop": 1035,
-    "brew": 1011,
-    "izzy": 591,
-    "main": 923,
-    "games": 167,
-    "formula": 1140
-  },
+  "at": "2026-12-29T13:19:13Z",
+  "imports": {},
   "hints": {
-    "trending": 18,
+    "trending": 19,
     "windows": 7,
-    "mac": 1984,
+    "mac": 1985,
     "android": 671,
-    "github": 338
+    "github": 385
   },
   "fail": [],
-  "winMatches": 225,
-  "meta": 2941,
-  "discoveries": 202,
-  "remaining": 4909,
-  "total": 10150,
-  "added": 3013,
+  "meta": 4494,
+  "discoveries": 224,
+  "remaining": 4957,
+  "total": 10374,
+  "added": 224,
   "tiers": {
-    "catalog": 6119,
-    "explore": 1537,
-    "dev": 2494
+    "catalog": 6108,
+    "explore": 1833,
+    "dev": 2433
   },
   "sources": {
     "fd": 2954,
     "flat": 1585,
+    "gh": 3515,
     "ios": 297,
     "brew": 925,
     "main": 935,
     "scoop": 1203,
-    "gh": 2008,
     "winget": 206,
     "games": 213,
     "formula": 2666,
     "izzy": 600
   },
   "retained": 2,
-  "translated": 9905,
+  "translated": 10120,
   "resources": {
     "total": 967,
     "installers": 7415,
     "fresh": 967,
     "translated": 807
   },
+  "debian": 4226,
   "resourcesAt": "2026-12-29T08:36:18Z",
   "translationJob": "success",
   "collectionJob": "success"
