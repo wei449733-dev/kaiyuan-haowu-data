@@ -1,43 +1,43 @@
 {
-  "at": "2026-12-28T15:46:40Z",
+  "at": "2026-12-29T02:04:54Z",
   "imports": {
-    "fd": 2922,
-    "flat": 1552,
+    "fd": 2954,
+    "flat": 1551,
     "getfoss": 269,
     "ios": 286,
-    "scoop": 1036,
-    "brew": 1011
+    "scoop": 1035,
+    "brew": 1012
   },
   "hints": {
     "trending": 18,
     "windows": 7,
     "mac": 1984,
     "android": 671,
-    "github": 272
+    "github": 232
   },
   "fail": [],
   "winMatches": 183,
-  "meta": 7164,
-  "discoveries": 202,
-  "remaining": 4767,
-  "total": 6936,
-  "added": 6936,
+  "meta": 2714,
+  "discoveries": 168,
+  "remaining": 4963,
+  "total": 7137,
+  "added": 201,
   "tiers": {
-    "catalog": 5449,
-    "explore": 958,
-    "dev": 529
+    "catalog": 5479,
+    "explore": 1127,
+    "dev": 531
   },
   "sources": {
-    "fd": 2922,
+    "fd": 2954,
     "flat": 1585,
     "ios": 296,
-    "brew": 917,
+    "brew": 919,
     "scoop": 1203,
-    "gh": 783,
+    "gh": 1049,
     "winget": 162
   },
-  "retained": 0,
-  "translated": 6731,
+  "retained": 1,
+  "translated": 6921,
   "translationJob": "success",
   "collectionJob": "success"
 }
