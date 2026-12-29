@@ -1,28 +1,28 @@
 {
-  "at": "2026-12-29T15:16:39Z",
+  "at": "2026-12-29T23:49:01Z",
   "imports": {},
   "hints": {
     "trending": 19,
     "windows": 7,
-    "mac": 1985,
+    "mac": 1993,
     "android": 671,
-    "github": 371
+    "github": 357
   },
   "fail": [],
-  "meta": 4403,
-  "discoveries": 96,
-  "remaining": 4938,
-  "total": 10470,
-  "added": 96,
+  "meta": 4391,
+  "discoveries": 125,
+  "remaining": 4832,
+  "total": 10595,
+  "added": 125,
   "tiers": {
     "catalog": 6109,
-    "explore": 1928,
+    "explore": 2053,
     "dev": 2433
   },
   "sources": {
     "fd": 2954,
     "flat": 1585,
-    "gh": 4621,
+    "gh": 5210,
     "ios": 297,
     "brew": 925,
     "main": 935,
@@ -33,7 +33,7 @@
     "izzy": 600
   },
   "retained": 2,
-  "translated": 10216,
+  "translated": 10336,
   "resources": {
     "total": 967,
     "installers": 7415,

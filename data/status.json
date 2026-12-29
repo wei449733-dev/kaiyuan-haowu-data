@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "at": "2026-12-29T15:11:00.313Z",
+  "at": "2026-12-29T23:45:22.429Z",
   "report": {
     "github": {
       "total": 1030,
@@ -12,7 +12,7 @@
     },
     "history": {
       "total": 1030,
-      "ok": 320
+      "ok": 334
     }
   },
   "last": {
@@ -23,7 +23,7 @@
   },
   "stores": 850,
   "storeTotal": 849,
-  "recent": 992,
+  "recent": 1001,
   "newCount": 0,
   "badLinks": 0,
   "issues": [
@@ -48,5 +48,5 @@
       403
     ]
   ],
-  "restCalls": 811
+  "restCalls": 515
 }
