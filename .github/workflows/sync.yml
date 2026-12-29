@@ -25,13 +25,13 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           src = Path('.github/workflows/sync.yml').read_text().split('\n')
-          for key,name in [('SCRIPT','update.cjs'),('SEED','catalog.json'),('INDEX','expand.py'),('STORE','resources.py'),('TRANSLATE','translate.py'),('LOCK','translate.lock')]:
+          for key,name in [('SCRIPT','update.cjs'),('SEED','catalog.json'),('INDEX','expand.py'),('STORE','resources.py'),('DEBIAN','debian.py'),('TRANSLATE','translate.py'),('LOCK','translate.lock')]:
               prefix='# '+key+' '
               lines=[s[len(prefix):] for s in src if s.startswith(prefix)]
               if not lines: raise ValueError(name)
               Path(name).write_text('\n'.join(lines)+'\n')
           PY
-          python3 -m py_compile expand.py translate.py resources.py
+          python3 -m py_compile expand.py translate.py resources.py debian.py
           node --check update.cjs
           node -e "if(require('./catalog.json').length!==1019)process.exit(1)"
           mkdir -p data
@@ -82,6 +82,7 @@ jobs:
               if len(rows)<2200 or len(rows)!=data['report']['total'] or data['schema']!=2:raise ValueError('Incomplete library')
               stats=data['report']
               stats['resources']=data.get('resources',{}).get('report',{})
+              stats['debian']=data.get('resources',{}).get('debian',{}).get('total',0)
               stats['resourcesAt']=data.get('resources',{}).get('at','')
               if file.stat().st_size>23000000:raise ValueError('library exceeds client budget')
               stats['translationJob']=os.environ['TRANSLATE']
@@ -90,6 +91,7 @@ jobs:
               with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
                   print('### 扩展目录',len(rows),'款\n\n本轮新增',stats.get('added',0),'款，已生成中文简介',sum(bool(x.get('tr') or x.get('cn')) for x in rows.values()),'款。\n', file=f)
                   print('独立来源',stats['resources'].get('total',0),'款，安装文件索引覆盖',stats['resources'].get('installers',0),'个项目。',file=f)
+                  print('Debian 程序候选',stats['debian'],'个，前端按名称和项目合并。',file=f)
                   print('本轮未能检查的来源',', '.join(stats.get('fail',[])) or '无', file=f)
           PY
           git config user.name "github-actions[bot]"
@@ -1749,10 +1751,10 @@ jobs:
 # INDEX         # Recheck the most popular apps each round, then rotate the rest.
 # INDEX         if not first:
 # INDEX             popular=sorted((k for k in targets if rows[k].get('stars',0)>=10000),key=lambda k:-rows[k]['stars'])[:240]
-# INDEX             targets=list(dict.fromkeys(popular+targets[:2300]))
+# INDEX             targets=list(dict.fromkeys(popular+targets[:3600]))
 # INDEX         else:targets=targets[:9200]
 # INDEX         extra=[k for k in seeds if k not in rows and k not in core]
-# INDEX         extra=sorted(extra,key=lambda k:hashlib.sha256((str(SLOT)+k).encode()).digest())[:530]
+# INDEX         extra=sorted(extra,key=lambda k:hashlib.sha256((str(SLOT)+k).encode()).digest())[:840]
 # INDEX         targets=extra+targets
 # INDEX         fail=0;processed=0;found=0
 # INDEX         start=time.monotonic()
@@ -1761,7 +1763,7 @@ jobs:
 # INDEX             batch=targets[j:j+28];query=[]
 # INDEX             for n,k in enumerate(batch):
 # INDEX                 a,b=k.split('/')
-# INDEX                 full=(k not in rows or any(p[0] in ('gh','scoop','brew','winget','main','games','izzy') for p in rows[k]['ports'].values()))
+# INDEX                 full=(k not in rows or any(p[0] in ('gh','scoop','brew','winget','main','games','izzy','flat','formula') for p in rows[k]['ports'].values()))
 # INDEX                 more=' latestRelease{tagName publishedAt isDraft isPrerelease releaseAssets(first:36){nodes{name size downloadUrl}}}' if full else ''
 # INDEX                 query.append('r%d:repository(owner:"%s",name:"%s"){nameWithOwner isFork isPrivate isArchived isDisabled stargazerCount pushedAt description licenseInfo{spdxId} %s}'%(n,a,b,more))
 # INDEX             try:
@@ -1874,6 +1876,16 @@ jobs:
 # INDEX         except Exception as err:
 # INDEX             report['fail'].append('resources');result['storeDay']=''
 # INDEX             log('Resources kept from previous run: '+str(err)[:145])
+# INDEX     if result.get('resources'):
+# INDEX         last=prev.get('resources',{}).get('debian',{})
+# INDEX         if last:result['resources']['debian']=last
+# INDEX         if daily or not last or last.get('at','')[:10]!=DAY:
+# INDEX             try:
+# INDEX                 import debian
+# INDEX                 result['resources']['debian']=debian.build(last,STAMP,source,text,exclude)
+# INDEX             except Exception as err:
+# INDEX                 report['fail'].append('debian')
+# INDEX                 log('Debian preserved: '+str(err)[:120])
 # INDEX     save(Path('expansion.json') if LOCAL else BASE/'library.json',result)
 # INDEX     log(json.dumps(report,ensure_ascii=False))
 # INDEX if __name__=='__main__':main()
@@ -2052,6 +2064,95 @@ jobs:
 # STORE     if len(stores)<max(700,len(old)*.84) or len(packages)<max(4500,len(previous.get('packages',{}))*.82):
 # STORE         raise ValueError('incomplete sources')
 # STORE     return dict(schema=1,at=feed['at'],rows=stores,langs=langs,packages=packages,report={'total':len(stores),'installers':len(packages),'fresh':len(set(stores)-set(old))})
+# DEBIAN """Select user-facing programs in Debian 13 main. Keep provenance and package hashes."""
+# DEBIAN import bz2, gzip, hashlib, lzma, re
+# DEBIAN
+# DEBIAN def build(previous,stamp,source,text,exclude):
+# DEBIAN     date=stamp[:10]
+# DEBIAN     def archive(security=False):
+# DEBIAN         prefix='security' if security else 'trixie'
+# DEBIAN         base='https://deb.debian.org/'+('debian-security/dists/trixie-security/' if security else 'debian/dists/trixie/')
+# DEBIAN         release=source(prefix+'.release',base+'Release').decode()
+# DEBIAN         if not re.search(r'^Codename: '+('trixie-security' if security else 'trixie')+'$',release,re.M):raise ValueError('series')
+# DEBIAN         def checked(name,path):
+# DEBIAN             m=re.search(r'^ +([a-f0-9]{64})\s+(\d+) +'+re.escape(path)+'$',release,re.M)
+# DEBIAN             raw=source(name,base+path)
+# DEBIAN             if not m or len(raw)!=int(m[2]) or hashlib.sha256(raw).hexdigest()!=m[1]:raise ValueError('inconsistent index')
+# DEBIAN             return raw
+# DEBIAN         return checked
+# DEBIAN     base=archive()
+# DEBIAN     secure=archive(True)
+# DEBIAN     def unpack(raw):
+# DEBIAN         for item in lzma.decompress(raw).decode('utf-8').strip().split('\n\n'):
+# DEBIAN             yield dict(re.findall(r'^([A-Za-z0-9-]+): (.*)$',re.sub('\n ', ' ',item),re.M))
+# DEBIAN     zh={}
+# DEBIAN     trans=bz2.decompress(base('trixie-zh.bz2','main/i18n/Translation-zh_CN.bz2')).decode()
+# DEBIAN     for block in trans.split('\n\n'):
+# DEBIAN         k=re.search(r'^Package: (\S+)',block,re.M)
+# DEBIAN         v=re.search(r'^Description-zh_CN: (.*)$',block,re.M)
+# DEBIAN         if k and v:zh[k[1]]=text(v[1],108)
+# DEBIAN     gui={}
+# DEBIAN     apps=gzip.decompress(base('trixie.yml.gz','main/dep11/Components-amd64.yml.gz')).decode()
+# DEBIAN     def field(section,lang='C'):
+# DEBIAN         part=re.search(r'^'+section+r':\n((?: +[^\n]*\n)+)',entry,re.M)
+# DEBIAN         val=part and re.search(r'^  '+lang+': (.*)$',part[1],re.M)
+# DEBIAN         if val and val[1][0:1] not in ('|','>'):return text(val[1].strip("'\""),105)
+# DEBIAN         return ''
+# DEBIAN     for entry in apps.split('\n---\n'):
+# DEBIAN         if not entry.startswith('Type: desktop-application\n'):continue
+# DEBIAN         pkg=re.search(r'^Package: (\S+)$',entry,re.M)
+# DEBIAN         if not pkg or pkg[1] in gui:continue
+# DEBIAN         gui[pkg[1]]=(field('Name'),field('Summary','zh-CN') or field('Summary','zh-Hans'))
+# DEBIAN     sections={'graphics':'图','x11':'系','gnome':'系','kde':'系','xfce':'系','games':'游','editors':'办','text':'办','math':'办','education':'办','science':'办','electronics':'办','sound':'影','video':'影','mail':'网','utils':'系','misc':'系','hamradio':'网','otherosfs':'系','gnustep':'系','news':'网','web':'网','net':'网','database':'系','devel':'系','comm':'网','tex':'办','vcs':'系'}
+# DEBIAN     refuse=re.compile(r'\b(?:plugin|plug.in|add.on|themes?|firmware|back.ends?|bindings?|libraries|library|runtime|extensions?|headers?|development files|codecs?|daemon|drivers?|modules?|server|framework|debugger|packages? for|shared data|data files|transitional|dumm[y]|KDE Plasma widget|translations?|documentation|language pack|manual pages|common files|example files|sample data|screensavers?|meta.package|emacs mode|fonts?|sound files|sound bank|test suite|python module|audio effects plugins?|X.Org X server|Linux kernel|scanning network|network sniffer|tunneling|exploit|packet capture|penetration test|network scanner|password recovery|hacker|vulnerability|password cracking|attack|intrusion|malicious|adult|security testing)\b',re.I)
+# DEBIAN     tools=re.compile(r'\b(?:player|ripper|recorder|archiver|bookmark manager|viewer|puzzle|editor|organizer|organiser|word processor|calculator|reader|simulator|synthesizer|emulator|paint|converter|compressor|encoder|decoder|animator|game|chess|solitaire|roguelike|music tracker|file manager|calendar|screen capture|image browser|time tracker|drawing|plotting|file search|downloader|web browser|dictionary|mail client|RSS aggregator|desktop application|text processor|transcoder|visualization|image manipulation|video editing|desktop utility|musical instrument|photo manager|spreadsheet|graphical interface)\b',re.I)
+# DEBIAN     tagged=re.compile(r'interface::(?:graphical|x11|text-mode|commandline)|x11::application')
+# DEBIAN     updates={a['Package']:a for a in unpack(secure('security.xz','main/binary-amd64/Packages.xz'))}
+# DEBIAN     def version(v):
+# DEBIAN         epoch,_,v2=v.rpartition(':')
+# DEBIAN         upstream,_,rev=v2.rpartition('-')
+# DEBIAN         return (int(epoch or 0),upstream or v2,rev if upstream else '0')
+# DEBIAN     def greater(a,b):
+# DEBIAN         # Debian ordering for the archive and the security pocket.
+# DEBIAN         def order(c):return -1 if c=='~' else 0 if not c else ord(c) if c.isalpha() else ord(c)+256
+# DEBIAN         for x,y in zip(version(a),version(b)):
+# DEBIAN             if x==y:continue
+# DEBIAN             if isinstance(x,int):return x>y
+# DEBIAN             while x or y:
+# DEBIAN                 i=re.match(r'^\D*',x)[0];j=re.match(r'^\D*',y)[0]
+# DEBIAN                 if i!=j:
+# DEBIAN                     for p in range(max(len(i),len(j))):
+# DEBIAN                         u=order(i[p:p+1]);v=order(j[p:p+1])
+# DEBIAN                         if u!=v:return u>v
+# DEBIAN                 x=x[len(i):];y=y[len(j):]
+# DEBIAN                 i=re.match(r'^\d*',x)[0];j=re.match(r'^\d*',y)[0]
+# DEBIAN                 if int(i or 0)!=int(j or 0):return int(i or 0)>int(j or 0)
+# DEBIAN                 x=x[len(i):];y=y[len(j):]
+# DEBIAN         return False
+# DEBIAN     rows={}
+# DEBIAN     for a in unpack(base('trixie.xz','main/binary-amd64/Packages.xz')):
+# DEBIAN         key=a['Package'];sect=a.get('Section','');tags=a.get('Tag','')
+# DEBIAN         if sect not in sections or not re.fullmatch('[a-z0-9][a-z0-9+.-]{1,67}',key) or '..' in key:continue
+# DEBIAN         if re.search(r'^(?:lib(?!reoffice)|python\d?-|elpa-|node-|ruby-|perl-|fonts-|golang-|gir1.2-|xserver-|aspell-|hunspell-)|-(?:dev|doc|base|common|data|bin|dbg|examples|extra|tests|core|server|plugins?|utils|dbgsym|headers|l10n|themes?|locale|tools|sound|icons|lang|daemon|demos|modules)$',key):continue
+# DEBIAN         desc=text(a.get('Description'),150)
+# DEBIAN         if not desc or refuse.search(desc) or exclude.search(key+' '+desc):continue
+# DEBIAN         if 'role::shared-lib' in tags or 'role::plugin' in tags:continue
+# DEBIAN         desktop=key in gui or 'interface::graphical' in tags or 'x11::application' in tags
+# DEBIAN         if not desktop and not (('role::program' in tags and tagged.search(tags) and sect not in ('net','devel','web','database')) or tools.search(desc)):continue
+# DEBIAN         name,cn=gui.get(key,('',''))
+# DEBIAN         if not name or len(name)>68 or re.search(r'[\[\]{}]|\\x',name):name=key
+# DEBIAN         old=previous.get('rows',{}).get(key,{})
+# DEBIAN         sec=updates.get(key)
+# DEBIAN         if sec and greater(sec['Version'],a['Version']):a=sec
+# DEBIAN         f=a['Filename']
+# DEBIAN         if not re.fullmatch(r'pool/(?:updates/)?main/[a-z0-9]{1,4}/[a-z0-9][a-z0-9+.-]+/'+re.escape(key)+r'_[a-zA-Z0-9.+~-]+_(amd64|all)\.deb',f) or '..' in f:continue
+# DEBIAN         gh=re.fullmatch(r'https?://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/?',a.get('Homepage',''))
+# DEBIAN         row=dict(name=name,en=desc,cn=cn or zh.get(key,''),area=sections[sect],section=sect,gui=desktop,v=a['Version'],f=f,b=int(a['Size']),sha=a['SHA256'],security=a is sec,since=old.get('since',date))
+# DEBIAN         if gh:row['gh']=gh[1].lower()
+# DEBIAN         if old.get('en')==desc and old.get('tr'):row['tr']=old['tr']
+# DEBIAN         rows[key]=row
+# DEBIAN     if len(rows)<max(2600,len(previous.get('rows',{}))*.85):raise ValueError('partial debian index')
+# DEBIAN     return dict(at=stamp,rows=rows,total=len(rows))
 # TRANSLATE """Translate short software descriptions only, offline. No project code or model scripts."""
 # TRANSLATE import json,hashlib,sys,re,time,os,urllib.request
 # TRANSLATE from pathlib import Path
@@ -2096,7 +2197,7 @@ jobs:
 # TRANSLATE  targets={}
 # TRANSLATE  cachepath=Path('translations.json')
 # TRANSLATE  cache=json.loads(cachepath.read_bytes()) if local and cachepath.is_file() else {}
-# TRANSLATE  for a in list(data['rows'].values())+list(data.get('resources',{}).get('rows',{}).values()):
+# TRANSLATE  for a in list(data['rows'].values())+list(data.get('resources',{}).get('rows',{}).values())+list(data.get('resources',{}).get('debian',{}).get('rows',{}).values()):
 # TRANSLATE   key=a.get('en','')
 # TRANSLATE   if a.get('tr') or a.get('cn') or not key:continue
 # TRANSLATE   if key in cache:
