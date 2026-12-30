@@ -1,40 +1,28 @@
 {
-  "at": "2026-12-30T06:51:14Z",
-  "imports": {
-    "fd": 2954,
-    "flat": 1554,
-    "getfoss": 268,
-    "ios": 286,
-    "scoop": 1036,
-    "brew": 1015,
-    "izzy": 591,
-    "main": 925,
-    "games": 167,
-    "formula": 1140
-  },
+  "at": "2026-12-30T19:45:32Z",
+  "imports": {},
   "hints": {
-    "trending": 19,
+    "trending": 14,
     "windows": 7,
-    "mac": 1993,
+    "mac": 1998,
     "android": 671,
-    "github": 407
+    "github": 384
   },
   "fail": [],
-  "winMatches": 227,
-  "meta": 4376,
-  "discoveries": 42,
-  "remaining": 4840,
-  "total": 10645,
-  "added": 50,
+  "meta": 4459,
+  "discoveries": 64,
+  "remaining": 4835,
+  "total": 10709,
+  "added": 64,
   "tiers": {
-    "catalog": 6117,
-    "explore": 2094,
-    "dev": 2434
+    "catalog": 6116,
+    "explore": 2160,
+    "dev": 2433
   },
   "sources": {
     "fd": 2954,
     "flat": 1588,
-    "gh": 5287,
+    "gh": 5493,
     "ios": 297,
     "brew": 929,
     "main": 937,
@@ -45,7 +33,7 @@
     "izzy": 600
   },
   "retained": 4,
-  "translated": 10385,
+  "translated": 10450,
   "resources": {
     "total": 966,
     "installers": 7384,
