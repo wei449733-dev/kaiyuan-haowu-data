@@ -1,19 +1,7 @@
 {
   "schema": 1,
-  "at": "2026-12-31T06:42:33.766Z",
+  "at": "2026-12-31T19:57:42.335Z",
   "report": {
-    "fd": {
-      "ok": 725,
-      "total": 726
-    },
-    "ios": {
-      "ok": 49,
-      "total": 49
-    },
-    "flat": {
-      "ok": 75,
-      "total": 75
-    },
     "github": {
       "total": 1030,
       "ok": 1030
@@ -24,7 +12,7 @@
     },
     "history": {
       "total": 1030,
-      "ok": 630
+      "ok": 371
     }
   },
   "last": {
@@ -33,7 +21,7 @@
     "flat": "2026-12-31T06:42:33.766Z",
     "discovery": "2026-12-28T15:11:00.213Z"
   },
-  "stores": 850,
+  "stores": 849,
   "storeTotal": 849,
   "recent": 1001,
   "newCount": 0,
@@ -60,5 +48,5 @@
       403
     ]
   ],
-  "restCalls": 811
+  "restCalls": 552
 }
